@@ -9,7 +9,7 @@ LabFlow is the application half of a public Platform Engineering and SRE learnin
 
 ## Status
 
-Implementation starts on 2026-11-20. This table is the source of truth for what exists.
+Implementation started on 2026-11-20. This table is the source of truth for what exists.
 
 | Capability | Status |
 | --- | --- |
@@ -17,9 +17,10 @@ Implementation starts on 2026-11-20. This table is the source of truth for what 
 | Contribution workflow (pull request template, ticket references, pull request check) | Running in CI |
 | Event contracts (CloudEvents JSON Schema) | `order.placed` validated by the hooks and by order-api's producer tests; the others land with their producers |
 | Payments: `psp-simulator` and `payment-api` in Docker Compose | Compose tested locally; Go tests in CI |
-| Checkout: `order-api` (catalogue, quotes, orders, outbox) in Docker Compose | Compose tested locally; Go tests in CI; the payment reconciler lands with `shipping-api` |
+| Checkout: `order-api` (catalogue, quotes, orders, outbox) in Docker Compose | Compose tested locally; Go tests in CI; the payment reconciler arrives in a later change |
+| Shipping: `shipping-api` quotes from rate cards, and `order-api` falls back to its flat rate, in Docker Compose | Compose tested locally; Python and Go tests in CI |
 | Email: `email-worker` sends order confirmations through Mailpit in Docker Compose | Compose tested locally; Python tests in CI |
-| Other services (stock, shipping, analytics, storefront) | Planned |
+| Other services (stock, analytics, storefront) | Planned |
 | Message broker adapters (RabbitMQ, Kafka, SNS + SQS) | RabbitMQ: `order-api` publishes `order.placed` through its outbox, in Docker Compose; Kafka and SNS + SQS planned |
 | Signed multi-arch images on GHCR | Planned |
 
@@ -98,6 +99,7 @@ make up
 | --- | --- |
 | <http://localhost:8082> | `order-api`, the shop's public API |
 | <http://localhost:8081> | `payment-api` |
+| <http://localhost:8083> | `shipping-api`, which only `order-api` calls |
 | <http://localhost:8090> | `psp-simulator`, the simulated payment provider |
 | <http://localhost:15672> | RabbitMQ management UI; sign in as `admin` with the password in `.secrets/rabbitmq-admin` |
 | <http://localhost:8025> | Mailpit, the simulated mail server; sign in as `admin` with the password in `.secrets/mailpit-ui` |
@@ -122,6 +124,10 @@ JSON
 ```
 
 The answer carries the order and its `access_token`; `GET /v1/orders/{order_id}` with `Authorization: Bearer <access_token>` reads it back. A total that no longer matches the quote gets 409 `price_changed` with the new quote, and nothing is charged.
+
+Shipping costs what shipping-api quotes for the order's zone, speed and weight, from the rate cards in [`rate-cards.json`](services/shipping-api/src/shipping_api/rate-cards.json): `curl -s 'localhost:8083/v1/quotes?zone=DE&speed=standard&weight_grams=1060'`. order-api makes one call and waits 150 ms for its answer; without a usable one it charges its own flat rate, and the answer's `shipping.rate_source` says which it was, `quote` or `flat_rate`. To watch the fallback, run `docker compose stop shipping-api`, which refuses every call at once, or `docker compose pause shipping-api`, which makes each call wait the whole timeout: after five failures in a row a circuit breaker stops the calls for 10 seconds, then lets one through to see whether shipping-api is back. `docker compose start shipping-api` or `docker compose unpause shipping-api` brings it back. `order_shipping_quotes_total` on order-api's `/metrics` counts the quoted, failed, rejected and skipped prices.
+
+The fallback changes the total only when the two prices differ. The order above weighs 1060 g, in the band up to 5 kg, which costs the flat rate, so it completes at the same total either way. An order of at most 1 kg (a single `PIP-ADJ-100`, for one) sent by standard shipping is quoted 1.00 less than the flat rate: quoted before the failure and checked out after it, it gets the 409 above with the flat-rate total, and completes once that total is sent under a new `Idempotency-Key`.
 
 The test cards are fictitious and work only against `psp-simulator`, which validates them like a real provider (check digit, brand, expiry, security code). `--brand` is `visa`, `mastercard` or `amex`; `--outcome` chooses what happens:
 
