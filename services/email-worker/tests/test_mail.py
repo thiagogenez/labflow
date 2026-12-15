@@ -316,14 +316,6 @@ def test_an_accepted_email_survives_a_server_that_stalls_on_quit(
     assert time.monotonic() - start < 2, "the worker waited on QUIT"
 
 
-def test_mailpit_keeps_emails_7_days_at_most():
-    """Mailpit's inbox holds customers' addresses and order links, so it
-    keeps no email longer than an event may live (D64); the test Mailpit runs
-    with the same setting."""
-    environment = containers.compose_service("mailpit")["environment"]
-    assert environment["MP_MAX_AGE"] == "7d"
-
-
 def late_lookup(monkeypatch, delay: float):
     """Makes the first name lookup answer, correctly, after delay seconds."""
     real, lookups = socket.getaddrinfo, []

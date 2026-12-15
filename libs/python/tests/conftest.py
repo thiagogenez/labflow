@@ -2,6 +2,8 @@
 
 import pytest
 
+from labflow import containers
+
 
 @pytest.fixture(name="secret_file")
 def fixture_secret_file(tmp_path):
@@ -13,3 +15,10 @@ def fixture_secret_file(tmp_path):
         return str(path)
 
     return write
+
+
+@pytest.fixture(scope="session", name="server")
+def fixture_server():
+    """One PostgreSQL for the session."""
+    with containers.postgres() as server:
+        yield server
