@@ -1,5 +1,5 @@
-"""email-worker's configuration: every problem reported at startup, and no
-secret from a variable's value."""
+"""email-worker's configuration, every problem reported at startup and no
+secret from a variable's value, and the worker's readiness."""
 
 import base64
 import secrets
