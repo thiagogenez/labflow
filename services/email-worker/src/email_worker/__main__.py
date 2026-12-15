@@ -44,6 +44,10 @@ class Settings:
         except ValueError as e:
             env.check(False, str(e))
         admin_addr = env.string("HTTP_ADDR", ":8080")
+        try:
+            admin.split_addr(admin_addr)
+        except ValueError as e:
+            env.check(False, f"HTTP_ADDR {e}")
         dsn = postgres.dsn_from_env(env, "DATABASE_URL")
         broker_url = rabbitmq.url_from_env(env)
         queue = env.string("RABBITMQ_QUEUE", "email-worker")

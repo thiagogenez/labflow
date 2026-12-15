@@ -2,6 +2,7 @@
 # backend are constrained to those pins.
 black
 cryptography
+httpx2
 pre-commit==4.7.0
 pylint
 pytest

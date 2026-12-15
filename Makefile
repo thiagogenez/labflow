@@ -28,11 +28,13 @@ venv:
 	uv pip install --python .venv/bin/python --no-deps --no-build-isolation --no-index $(addprefix -e ,$(python_packages))
 
 # A service's pins come from its pyproject.toml and libs/python's, which it
-# installs from source; the development tools are constrained to the other
-# pins, so one environment holds them all.
+# installs from source. One environment holds every package, so each service
+# is constrained to the pins of the services compiled before it, and the
+# development tools to all of them.
 lock:
-	for dir in $(python_services); do \
-	  (cd "$$dir" && $(compile) --no-emit-package labflow pyproject.toml -o requirements.txt) || exit 1; \
+	constraints=; for dir in $(python_services); do \
+	  (cd "$$dir" && $(compile) $$constraints --no-emit-package labflow pyproject.toml -o requirements.txt) || exit 1; \
+	  constraints="$$constraints -c ../../$$dir/requirements.txt"; \
 	done
 	$(compile) requirements-build.in -o requirements-build.txt
 	$(compile) $(addprefix -c ,$(python_requirements)) -c requirements-build.txt requirements-dev.in -o requirements-dev.txt

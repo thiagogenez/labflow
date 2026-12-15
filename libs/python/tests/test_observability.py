@@ -51,6 +51,46 @@ def test_parse_level_refuses_unknown_levels():
         logs.parse_level("verbose")
 
 
+@pytest.mark.parametrize(
+    "addr, want",
+    [
+        (":8080", ("", 8080)),
+        ("127.0.0.1:9090", ("127.0.0.1", 9090)),
+        ("shipping-api:80", ("shipping-api", 80)),
+        (":0", ("", 0)),
+        (":65535", ("", 65535)),
+    ],
+)
+def test_split_addr(addr, want):
+    """HTTP_ADDR is host:port or :port, as Go's net.Listen takes it."""
+    assert admin.split_addr(addr) == want
+
+
+@pytest.mark.parametrize(
+    "addr",
+    [
+        "",
+        "8080",
+        "localhost",
+        ":",
+        ":http",
+        ":65536",
+        ":-1",
+        ":+80",
+        ": 80",
+        "[::1]:8080",
+        "[]:8080",
+        "[127.0.0.1:9090",
+        "::1:8080",
+    ],
+)
+def test_split_addr_refuses_anything_else(addr):
+    """No colon, a port that is no number up to 65535, or an IPv6 host is an
+    error."""
+    with pytest.raises(ValueError, match="must be host:port or :port"):
+        admin.split_addr(addr)
+
+
 def status(url: str) -> int:
     """The HTTP status a GET of url answers."""
     try:

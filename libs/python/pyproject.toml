@@ -7,10 +7,14 @@ dependencies = [
     "opentelemetry-api>=1.38",
     "opentelemetry-exporter-otlp-proto-http>=1.38",
     "opentelemetry-sdk>=1.38",
-    "pika>=1.5",
     "prometheus-client>=0.23",
-    "psycopg[binary]>=3.2",
 ]
+
+# A service asks for the clients it uses, labflow[postgres,rabbitmq], so its
+# image holds no others.
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2"]
+rabbitmq = ["pika>=1.5"]
 
 [build-system]
 requires = ["hatchling"]

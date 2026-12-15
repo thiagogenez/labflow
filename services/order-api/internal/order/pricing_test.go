@@ -53,7 +53,7 @@ func TestPriceMatchesTheContractExample(t *testing.T) {
 		products[l.SKU] = Product{SKU: l.SKU, Name: l.Name, UnitPriceGross: l.UnitPriceGross, TaxRateBps: l.TaxRateBps}
 		items = append(items, Item{SKU: l.SKU, Quantity: l.Quantity})
 	}
-	p, err := price(items, products, "DE", SpeedStandard, testRates(t))
+	p, err := price(items, products, "DE", SpeedStandard, testRates(t).flat)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,10 +89,10 @@ func TestSplitShippingFollowsTheGoodsRates(t *testing.T) {
 
 func TestPriceRejectsUnknownSKUsAndOverflow(t *testing.T) {
 	products := map[string]Product{"BIG": {SKU: "BIG", Name: "Big", UnitPriceGross: maxAmount / 50, TaxRateBps: 1900}}
-	if _, err := price([]Item{{"NOPE", 1}}, products, "DE", SpeedStandard, testRates(t)); err == nil {
+	if _, err := price([]Item{{"NOPE", 1}}, products, "DE", SpeedStandard, testRates(t).flat); err == nil {
 		t.Fatal("an unknown SKU was priced")
 	}
-	if _, err := price([]Item{{"BIG", 99}}, products, "DE", SpeedStandard, testRates(t)); err == nil {
+	if _, err := price([]Item{{"BIG", 99}}, products, "DE", SpeedStandard, testRates(t).flat); err == nil {
 		t.Fatal("a line beyond the largest amount was priced")
 	}
 }

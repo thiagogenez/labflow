@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -89,9 +90,16 @@ func (e *Env) URL(name string) *url.URL {
 		return nil
 	}
 	u, err := url.Parse(v)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		e.errs = append(e.errs, fmt.Errorf("%s must be an absolute http or https URL", name))
 		return nil
+	}
+	// url.Parse checks only that a port is digits.
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			e.errs = append(e.errs, fmt.Errorf("%s must have a port from 1 to 65535", name))
+			return nil
+		}
 	}
 	if u.User != nil {
 		// A credential belongs in a secret file, and an error must not repeat it.

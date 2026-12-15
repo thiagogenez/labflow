@@ -9,6 +9,8 @@ x-go-build: &go-build
 
 x-telemetry: &telemetry
   OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  # A request's query string goes into its span, and nothing else bounds it.
+  OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT: 1024
 
 # The container rules from AGENTS.md: non-root (the image), read-only root
 # filesystem, no Linux capabilities, no privilege escalation.
@@ -215,6 +217,26 @@ services:
       payment-api-migrate: { condition: service_completed_successfully }
       psp-simulator: { condition: service_healthy }
 
+  # Only order-api calls shipping-api: its port is published on this host for
+  # curl alone. It has no database and no secret; its rate cards are a file in
+  # the image.
+  shipping-api:
+    <<: *hardening
+    image: labflow/shipping-api:local
+    # > SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT + the 5 seconds the last spans may take
+    stop_grace_period: 40s
+    build:
+      context: .
+      dockerfile: services/python.Dockerfile
+      args: { SERVICE: shipping-api }
+    environment:
+      <<: *telemetry
+      # The stable HTTP span attributes, which the Go services already send.
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
+    ports:
+      - "127.0.0.1:8083:8080"
+    healthcheck: *healthcheck
+
   order-api-migrate:
     <<: *hardening
     image: labflow/order-api:local
@@ -260,6 +282,7 @@ services:
       DATABASE_URL: postgres://orders_app@postgres:5432/orders?sslmode=disable
       DATABASE_PASSWORD_FILE: /run/secrets/orders-app
       PAYMENT_API_URL: http://payment-api:8080
+      SHIPPING_API_URL: http://shipping-api:8080
       FLAT_RATES_FILE: /etc/order-api/flat-rates.json
       ORDER_TOKEN_KEY_FILE: /run/secrets/order-token-key
       BROKER: rabbitmq
@@ -278,6 +301,7 @@ services:
       # Started, not healthy: checkout works without the broker, and the
       # outbox relay retries until RabbitMQ answers.
       rabbitmq: { condition: service_started }
+      # No shipping-api here: order-api starts without it, at the flat rate.
 
   email-worker-migrate:
     <<: *hardening
