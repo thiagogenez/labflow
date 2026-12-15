@@ -1,6 +1,7 @@
 """The admin port of a worker: /healthz, /readyz and /metrics, as the Go
 services serve them."""
 
+import re
 import threading
 import urllib.request
 from collections.abc import Callable
@@ -12,10 +13,15 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 _PROBE_TIMEOUT_SECONDS = 2
 
 
-def _split(addr: str) -> tuple[str, int]:
-    """Splits ":8080" or "host:8080"; an empty host listens everywhere."""
-    host, _, port = addr.rpartition(":")
-    return host, int(port)
+def split_addr(addr: str) -> tuple[str, int]:
+    """Splits ":8080" or "host:8080" into host and port, raising ValueError
+    for anything else. An empty host listens everywhere. The host is a name
+    or an IPv4 address: the services listen on IPv4, so a bracketed IPv6
+    address is refused here and not at the bind."""
+    match = re.fullmatch(r"([^][:]*):([0-9]{1,5})", addr)
+    if match is None or int(match[2]) > 65535:
+        raise ValueError("must be host:port or :port, with a port up to 65535")
+    return match[1], int(match[2])
 
 
 class AdminServer:
@@ -58,7 +64,7 @@ class AdminServer:
             ) -> None:  # pylint: disable=redefined-builtin
                 """Probes every few seconds would flood the log."""
 
-        self._server = ThreadingHTTPServer(_split(addr), Handler)
+        self._server = ThreadingHTTPServer(split_addr(addr), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     @property
@@ -79,7 +85,7 @@ class AdminServer:
 def probe(addr: str) -> None:
     """The container health check: raises unless /readyz on the local port
     answers 204."""
-    _, port = _split(addr)
+    _, port = split_addr(addr)
     with urllib.request.urlopen(
         f"http://127.0.0.1:{port}/readyz", timeout=_PROBE_TIMEOUT_SECONDS
     ) as response:

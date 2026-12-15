@@ -1,0 +1,37 @@
+{
+  "description": "Shipping quote examples (D55): shipping-api answers GET /v1/quotes with the zone, speed and weight it was asked for, the gross amount in minor units and the currency. A weight above 31500 g is priced as several parcels. shipping-api's tests answer every request below with exactly its response, and order-api's tests send each request and accept each response.",
+  "quotes": [
+    {
+      "request": { "zone": "DE", "speed": "standard", "weight_grams": 450 },
+      "response": { "zone": "DE", "speed": "standard", "weight_grams": 450, "amount": 490, "currency": "EUR" }
+    },
+    {
+      "request": { "zone": "DE", "speed": "standard", "weight_grams": 1000 },
+      "response": { "zone": "DE", "speed": "standard", "weight_grams": 1000, "amount": 490, "currency": "EUR" }
+    },
+    {
+      "request": { "zone": "DE", "speed": "standard", "weight_grams": 1001 },
+      "response": { "zone": "DE", "speed": "standard", "weight_grams": 1001, "amount": 590, "currency": "EUR" }
+    },
+    {
+      "request": { "zone": "DE", "speed": "express", "weight_grams": 5000 },
+      "response": { "zone": "DE", "speed": "express", "weight_grams": 5000, "amount": 1290, "currency": "EUR" }
+    },
+    {
+      "request": { "zone": "EU-1", "speed": "standard", "weight_grams": 7500 },
+      "response": { "zone": "EU-1", "speed": "standard", "weight_grams": 7500, "amount": 1390, "currency": "EUR" }
+    },
+    {
+      "request": { "zone": "EU-2", "speed": "express", "weight_grams": 31500 },
+      "response": { "zone": "EU-2", "speed": "express", "weight_grams": 31500, "amount": 4290, "currency": "EUR" }
+    },
+    {
+      "request": { "zone": "EU-3", "speed": "standard", "weight_grams": 31501 },
+      "response": { "zone": "EU-3", "speed": "standard", "weight_grams": 31501, "amount": 4280, "currency": "EUR" }
+    },
+    {
+      "request": { "zone": "DE", "speed": "standard", "weight_grams": 63000 },
+      "response": { "zone": "DE", "speed": "standard", "weight_grams": 63000, "amount": 3580, "currency": "EUR" }
+    }
+  ]
+}

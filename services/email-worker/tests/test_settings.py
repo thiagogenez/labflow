@@ -78,6 +78,7 @@ def test_a_valid_environment(environ, files):
         ),
         ({"ORDER_PAGE_URL": "http://localhost:http/orders/"}, "with a valid port"),
         ({"LOG_LEVEL": "loud"}, "invalid log level"),
+        ({"HTTP_ADDR": "8080"}, "HTTP_ADDR must be host:port"),
         ({"ORDER_PAGE_URL": "http://shop.example/orders/"}, "must use https"),
         ({"SMTP_CA_FILE": "/absent.crt"}, "SMTP_CA_FILE"),
     ],

@@ -1,4 +1,5 @@
-"""The same cases as libs/go/config's tests."""
+"""The cases of libs/go/config's tests, with the subset of Go's duration
+syntax that Env.duration reads."""
 
 import pytest
 
@@ -12,6 +13,28 @@ from labflow.config import ConfigError, Env
         ({"A": " y "}, lambda e: e.string("A", "x"), "y", None),
         ({}, lambda e: e.required("A"), "", "A is required"),
         ({"A": "  "}, lambda e: e.required("A"), "", "A is required"),
+        ({}, lambda e: e.duration("D", 1), 1, None),
+        ({"D": "5s"}, lambda e: e.duration("D", 1), 5, None),
+        ({"D": "150ms"}, lambda e: e.duration("D", 1), 0.15, None),
+        ({"D": "1m"}, lambda e: e.duration("D", 1), 60, None),
+        ({"D": "1.5s"}, lambda e: e.duration("D", 1), 1.5, None),
+        ({"D": "1m30s"}, lambda e: e.duration("D", 1), 90, None),
+        ({"D": "1h1m1.5s"}, lambda e: e.duration("D", 1), 3661.5, None),
+        ({"D": "soon"}, lambda e: e.duration("D", 1), 1, "D must be a positive"),
+        ({"D": "-1s"}, lambda e: e.duration("D", 1), 1, "D must be a positive"),
+        ({"D": "0s"}, lambda e: e.duration("D", 1), 1, "D must be a positive"),
+        (
+            {"D": "9" * 400 + "s"},
+            lambda e: e.duration("D", 1),
+            1,
+            "D must be a positive",
+        ),
+        ({"D": "5"}, lambda e: e.duration("D", 1), 1, "D must be a positive"),
+        ({"D": "3 s"}, lambda e: e.duration("D", 1), 1, "D must be a positive"),
+        # Go reads these; no service uses them.
+        ({"D": "+3s"}, lambda e: e.duration("D", 1), 1, "D must be a positive"),
+        ({"D": ".5s"}, lambda e: e.duration("D", 1), 1, "D must be a positive"),
+        ({"D": "100us"}, lambda e: e.duration("D", 1), 1, "D must be a positive"),
         (
             {"U": "http://psp:8080"},
             lambda e: e.url("U").geturl(),

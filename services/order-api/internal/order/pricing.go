@@ -53,6 +53,11 @@ func LoadFlatRates(path string) (FlatRates, error) {
 	return rates, nil
 }
 
+// flat prices shipping from the table, whatever the weight (D14).
+func (r FlatRates) flat(zone, speed string, _ int64) (int64, string) {
+	return r[zone][speed], RateSourceFlat
+}
+
 // Amounts is a gross amount split into net and VAT.
 type Amounts struct {
 	Net   int64 `json:"net_amount"`

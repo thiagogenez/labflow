@@ -8,8 +8,13 @@ when a Python service first needs it.
 """
 
 import os
+import re
 from collections.abc import Mapping
 from urllib.parse import SplitResult, urlsplit
+
+# The units Env.duration reads, in milliseconds.
+_DURATION_UNITS = {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000}
+_DURATION_PART = r"([0-9]+(?:\.[0-9]+)?)(ms|s|m|h)"
 
 
 class ConfigError(Exception):
@@ -65,6 +70,26 @@ class Env:
         if not value:
             self._errors.append(f"{name}_FILE {path} is empty")
         return value
+
+    def duration(self, name: str, default: float) -> float:
+        """Parses a positive duration such as "5s", "150ms", "1.5s" or
+        "1m30s" into seconds, or returns default when unset. It reads a subset
+        of Go's duration syntax: one or more decimal numbers, each followed by
+        ms, s, m or h."""
+        value = self._value(name)
+        if not value:
+            return default
+        milliseconds = 0.0
+        if re.fullmatch(rf"(?:{_DURATION_PART})+", value):
+            milliseconds = sum(
+                float(number) * _DURATION_UNITS[unit]
+                for number, unit in re.findall(_DURATION_PART, value)
+            )
+        # A number of hundreds of digits is infinite as a float.
+        if not 0 < milliseconds < float("inf"):
+            self._errors.append(f"{name} must be a positive duration, got {value!r}")
+            return default
+        return milliseconds / 1000
 
     def url(self, name: str) -> SplitResult | None:
         """Parses a required absolute http or https URL without credentials."""

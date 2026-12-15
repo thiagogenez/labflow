@@ -10,6 +10,10 @@ import (
 	"os"
 )
 
+// maxParcelGrams is one parcel, the last weight band of shipping-api's rate
+// cards. A heavier order ships as several parcels; a product cannot be split.
+const maxParcelGrams = 31500
+
 // LoadCatalogue reads and checks a catalogue file: a JSON array of products
 // with unique SKUs (D68).
 func LoadCatalogue(path string) ([]Product, error) {
@@ -44,8 +48,8 @@ func LoadCatalogue(path string) ([]Product, error) {
 			return nil, fmt.Errorf("catalogue %s: %s needs a positive price in minor units", path, p.SKU)
 		case !vatRates[p.TaxRateBps]:
 			return nil, fmt.Errorf("catalogue %s: %s needs tax_rate_bps 1900 or 700, German standard or reduced VAT", path, p.SKU)
-		case p.WeightGrams <= 0:
-			return nil, fmt.Errorf("catalogue %s: %s needs a positive weight_grams", path, p.SKU)
+		case p.WeightGrams <= 0 || p.WeightGrams > maxParcelGrams:
+			return nil, fmt.Errorf("catalogue %s: %s needs a weight_grams of 1 to %d, one parcel", path, p.SKU, maxParcelGrams)
 		}
 		seen[p.SKU] = true
 	}

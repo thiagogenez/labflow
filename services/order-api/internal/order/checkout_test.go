@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -89,10 +90,81 @@ func fixed(status int, body string) func(payRequest) (int, string) {
 	return func(payRequest) (int, string) { return status, body }
 }
 
+// fakeShipping stands in for shipping-api: it records every quote request and
+// answers as respond says.
+type fakeShipping struct {
+	mu       sync.Mutex
+	requests []url.Values
+	respond  func(url.Values) (int, string)
+	stalled  chan struct{}
+}
+
+// newFakeShipping serves the stand-in at GET /v1/quotes and nowhere else, so
+// a client using another method or path never reaches it.
+func newFakeShipping(t *testing.T, respond func(url.Values) (int, string)) (*fakeShipping, *url.URL) {
+	t.Helper()
+	f := &fakeShipping{respond: respond}
+	mux := http.NewServeMux()
+	mux.Handle("GET /v1/quotes", f)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	base, _ := url.Parse(srv.URL)
+	return f, base
+}
+
+func (f *fakeShipping) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests = append(f.requests, r.URL.Query())
+	respond, stalled := f.respond, f.stalled
+	f.mu.Unlock()
+	status, body := respond(r.URL.Query())
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if stalled != nil {
+		w.(http.Flusher).Flush()
+		<-stalled
+	}
+	_, _ = w.Write([]byte(body))
+}
+
+// stallBody makes every answer send its headers at once and hold its body
+// back until release is closed.
+func (f *fakeShipping) stallBody(release chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stalled = release
+}
+
+func (f *fakeShipping) answer(respond func(url.Values) (int, string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.respond = respond
+}
+
+func (f *fakeShipping) calls() []url.Values {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]url.Values(nil), f.requests...)
+}
+
+func unavailable(url.Values) (int, string) { return http.StatusServiceUnavailable, `{}` }
+
+// rejected answers as shipping-api does to a request it cannot read.
+func rejected(url.Values) (int, string) { return http.StatusBadRequest, `{"status":400}` }
+
+// quoted answers as shipping-api does, with one price for every parcel.
+func quoted(amount int64) func(url.Values) (int, string) {
+	return func(q url.Values) (int, string) {
+		return http.StatusOK, fmt.Sprintf(`{"zone":%q,"speed":%q,"weight_grams":%s,"amount":%d,"currency":"EUR"}`,
+			q.Get("zone"), q.Get("speed"), q.Get("weight_grams"), amount)
+	}
+}
+
 type testAPI struct {
 	h      http.Handler
 	pool   *pgxpool.Pool
 	pay    *fakePayments
+	ship   *fakeShipping
 	tokens *Tokens
 }
 
@@ -107,12 +179,16 @@ func newAPI(t *testing.T) *testAPI {
 	srv := httptest.NewServer(pay)
 	t.Cleanup(srv.Close)
 	base, _ := url.Parse(srv.URL)
+	// shipping-api is unavailable unless a test says otherwise, so orders ship
+	// at the flat rate, as the cases written before shipping-api expect.
+	ship, shipBase := newFakeShipping(t, unavailable)
 	key := make([]byte, 32)
 	_, _ = rand.Read(key) // never fails
 	tokens, _ := NewTokens(key)
 	log := slog.New(slog.DiscardHandler)
 	mux := http.NewServeMux()
-	Register(mux, NewService(store, NewPayments(base), testRates(t), log), tokens, idempotency.NewStore(pool, log), log)
+	svc := NewService(store, NewPayments(base), NewShippingQuotes(shipBase, time.Second, log), testRates(t), log)
+	Register(mux, svc, tokens, idempotency.NewStore(pool, log), log)
 	// Every request runs in a span, as behind libs/go/httpserver.
 	tp := sdktrace.NewTracerProvider()
 	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
@@ -121,7 +197,7 @@ func newAPI(t *testing.T) *testAPI {
 		defer span.End()
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	})
-	return &testAPI{h: traced, pool: pool, pay: pay, tokens: tokens}
+	return &testAPI{h: traced, pool: pool, pay: pay, ship: ship, tokens: tokens}
 }
 
 func checkoutBody(mutate func(map[string]any)) string {
@@ -138,6 +214,15 @@ func checkoutBody(mutate func(map[string]any)) string {
 	}
 	b, _ := json.Marshal(req)
 	return string(b)
+}
+
+// lightCart is one pipette of 160 g, which shipping-api's rate cards send to
+// Germany for 4.90, below the flat rate of 5.90: 93.90 quoted, 94.90 flat.
+func lightCart(total int64) func(map[string]any) {
+	return func(m map[string]any) {
+		m["lines"] = []any{map[string]any{"sku": "PIP-ADJ-100", "quantity": 1}}
+		m["expected_total"] = total
+	}
 }
 
 func (a *testAPI) do(t *testing.T, method, path, key, auth, body string) (*httptest.ResponseRecorder, map[string]any) {
@@ -372,7 +457,7 @@ func TestEmailsMatchTheContract(t *testing.T) {
 	o := Order{ID: "01a1f874-3be8-7fa4-95f5-868d7d69c709", Customer: Customer{FirstName: "Ada"}}
 	o.Priced, _ = price([]Item{{"PIP-ADJ-100", 1}},
 		map[string]Product{"PIP-ADJ-100": {SKU: "PIP-ADJ-100", Name: "Pipette", UnitPriceGross: 8900, TaxRateBps: 1900}},
-		"DE", SpeedStandard, testRates(t))
+		"DE", SpeedStandard, testRates(t).flat)
 	ctx, span := sdktrace.NewTracerProvider().Tracer("test").Start(context.Background(), "test")
 	defer span.End()
 	for _, tt := range tests {
@@ -657,6 +742,29 @@ func TestImportRefusesTrailingData(t *testing.T) {
 	}
 }
 
+// A product weighs at least a gram and at most one parcel of 31.5 kg.
+func TestCatalogueBoundsAProductsWeight(t *testing.T) {
+	tests := []struct {
+		grams int
+		ok    bool
+	}{
+		{0, false},
+		{1, true},
+		{31500, true},
+		{31501, false},
+	}
+	for _, tt := range tests {
+		path := filepath.Join(t.TempDir(), "catalogue.json")
+		one := fmt.Sprintf(`[{"sku":"LBL-PRN-01","name":"Label printer","unit_price_gross":18900,"tax_rate_bps":1900,"weight_grams":%d}]`, tt.grams)
+		if err := os.WriteFile(path, []byte(one), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadCatalogue(path); (err == nil) != tt.ok {
+			t.Errorf("a product of %d g: error %v, accepted %v", tt.grams, err, tt.ok)
+		}
+	}
+}
+
 // The customer pays only the total they were shown (D66).
 func TestChangedTotalIsNotCharged(t *testing.T) {
 	a := newAPI(t)
@@ -669,6 +777,124 @@ func TestChangedTotalIsNotCharged(t *testing.T) {
 	}
 	if n := a.count(t, `SELECT count(*) FROM orders`); n != 0 || len(a.pay.calls()) != 0 {
 		t.Fatalf("%d orders and %d charges after a price change, want none", n, len(a.pay.calls()))
+	}
+}
+
+// Shipping costs what shipping-api quotes for the order's zone, speed and
+// weight, and the event says so (D55).
+func TestCheckoutShipsAtShippingAPIsQuote(t *testing.T) {
+	a := newAPI(t)
+	a.ship.answer(quoted(490))
+	w, out := a.do(t, http.MethodPost, "/v1/orders", "k1", "", checkoutBody(lightCart(9390)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("checkout %d %v", w.Code, out)
+	}
+	shipping := out["shipping"].(map[string]any)
+	if shipping["rate_source"] != RateSourceQuote || shipping["gross_amount"] != float64(490) {
+		t.Fatalf("shipping %v, want the quote of 490", shipping)
+	}
+	want := url.Values{"zone": {"DE"}, "speed": {"standard"}, "weight_grams": {"160"}}
+	if calls := a.ship.calls(); len(calls) != 1 || calls[0].Encode() != want.Encode() {
+		t.Fatalf("shipping-api calls %v, want one for %v", calls, want)
+	}
+	var payload []byte
+	if err := a.pool.QueryRow(context.Background(), `SELECT payload FROM outbox`).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkOrderPlaced(payload); err != nil {
+		t.Fatalf("%v\n%s", err, payload)
+	}
+	var e struct {
+		Data struct {
+			Shipping Shipping `json:"shipping"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(payload, &e); err != nil || e.Data.Shipping.RateSource != RateSourceQuote || e.Data.Shipping.Gross != 490 {
+		t.Fatalf("the event does not carry the quoted shipping: %v\n%s", err, payload)
+	}
+}
+
+// Without shipping-api the order still completes, at the flat rate (D55).
+func TestCheckoutFallsBackToTheFlatRate(t *testing.T) {
+	a := newAPI(t)
+	w, out := a.do(t, http.MethodPost, "/v1/orders", "k1", "", checkoutBody(nil))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("checkout %d %v", w.Code, out)
+	}
+	shipping := out["shipping"].(map[string]any)
+	if shipping["rate_source"] != RateSourceFlat || shipping["gross_amount"] != float64(590) {
+		t.Fatalf("shipping %v, want the flat rate of 590", shipping)
+	}
+	if len(a.ship.calls()) != 1 {
+		t.Fatalf("%d shipping-api calls, want one attempt and no retry", len(a.ship.calls()))
+	}
+}
+
+// A customer who was shown shipping-api's price and checks out after it
+// failed is shown the flat-rate total before paying it (D66).
+func TestCheckoutAfterShippingAPIFailsConfirmsTheNewTotal(t *testing.T) {
+	a := newAPI(t)
+	a.ship.answer(quoted(490))
+	quote := `{"shipping_country":"DE","shipping_speed":"standard","lines":[{"sku":"PIP-ADJ-100","quantity":1}]}`
+	w, out := a.do(t, http.MethodPost, "/v1/quotes", "", "", quote)
+	if total := out["totals"].(map[string]any)["gross_amount"]; w.Code != http.StatusOK || total != float64(9390) {
+		t.Fatalf("quote %d %v, want a total of 9390", w.Code, out)
+	}
+	a.ship.answer(unavailable)
+	w, out = a.do(t, http.MethodPost, "/v1/orders", "k1", "", checkoutBody(lightCart(9390)))
+	if w.Code != http.StatusConflict || out["code"] != "price_changed" {
+		t.Fatalf("status %d %v, want 409 price_changed", w.Code, out)
+	}
+	current := out["quote"].(map[string]any)
+	if current["totals"].(map[string]any)["gross_amount"] != float64(9490) || current["shipping"].(map[string]any)["rate_source"] != RateSourceFlat {
+		t.Fatalf("quote %v, want the flat-rate total of 9490", current)
+	}
+	if n := a.count(t, `SELECT count(*) FROM orders`); n != 0 || len(a.pay.calls()) != 0 {
+		t.Fatalf("%d orders and %d charges after a price change, want none", n, len(a.pay.calls()))
+	}
+	w, out = a.do(t, http.MethodPost, "/v1/orders", "k2", "", checkoutBody(lightCart(9490)))
+	if w.Code != http.StatusCreated || out["shipping"].(map[string]any)["rate_source"] != RateSourceFlat {
+		t.Fatalf("checkout at the confirmed total: %d %v, want 201 at the flat rate", w.Code, out)
+	}
+}
+
+// A cart that shipping-api quotes at the flat rate's own price keeps its
+// total when shipping-api fails, so its checkout goes through unasked.
+func TestCheckoutAtAnUnchangedTotalNeedsNoConfirmation(t *testing.T) {
+	a := newAPI(t)
+	// One pipette of 160 g and three notebooks of 450 g: 1510 g, 5.90 either way.
+	a.ship.answer(quoted(590))
+	quote := `{"shipping_country":"DE","shipping_speed":"standard","lines":[{"sku":"PIP-ADJ-100","quantity":1},{"sku":"NBK-A4-100","quantity":3}]}`
+	w, out := a.do(t, http.MethodPost, "/v1/quotes", "", "", quote)
+	if w.Code != http.StatusOK || out["totals"].(map[string]any)["gross_amount"] != float64(13240) ||
+		out["shipping"].(map[string]any)["rate_source"] != RateSourceQuote {
+		t.Fatalf("quote %d %v, want a quoted total of 13240", w.Code, out)
+	}
+	if calls := a.ship.calls(); len(calls) != 1 || calls[0].Get("weight_grams") != "1510" {
+		t.Fatalf("shipping-api calls %v, want one for the 1510 g of every line", calls)
+	}
+	a.ship.answer(unavailable)
+	w, out = a.do(t, http.MethodPost, "/v1/orders", "k1", "", checkoutBody(nil))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("checkout %d %v, want 201 and no price change", w.Code, out)
+	}
+	if out["totals"].(map[string]any)["gross_amount"] != float64(13240) || out["shipping"].(map[string]any)["rate_source"] != RateSourceFlat {
+		t.Fatalf("order %v, want the total of 13240 at the flat rate", out)
+	}
+}
+
+// A quote no real shipment costs is no quote: the order completes at the
+// flat rate.
+func TestCheckoutIgnoresAQuoteAboveTheCeiling(t *testing.T) {
+	a := newAPI(t)
+	a.ship.answer(quoted(1_000_000_001))
+	w, out := a.do(t, http.MethodPost, "/v1/orders", "k1", "", checkoutBody(nil))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("checkout %d %v", w.Code, out)
+	}
+	shipping := out["shipping"].(map[string]any)
+	if shipping["rate_source"] != RateSourceFlat || shipping["gross_amount"] != float64(590) {
+		t.Fatalf("shipping %v, want the flat rate of 590", shipping)
 	}
 }
 

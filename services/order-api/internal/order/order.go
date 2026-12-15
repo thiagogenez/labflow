@@ -19,6 +19,8 @@ const (
 const (
 	// RateSourceFlat marks shipping priced from the flat-rate table (D14).
 	RateSourceFlat = "flat_rate"
+	// RateSourceQuote marks shipping priced by shipping-api (D55).
+	RateSourceQuote = "quote"
 	// currency is the only one the shop sells in (D54).
 	currency = "EUR"
 )
@@ -101,12 +103,15 @@ type Item struct {
 	Quantity int    `json:"quantity"`
 }
 
-// price prices the requested items for a destination from the catalogue and
-// the flat rates. Amounts are rounded per line, and totals are the sums of
-// the lines and shipping (D54).
-func price(items []Item, products map[string]Product, country, speed string, rates FlatRates) (Priced, error) {
+// price prices the requested items for a destination from the catalogue.
+// shipping gives the gross shipping price of the whole order, by zone, speed
+// and weight, and where that price came from. Amounts are rounded per line,
+// and totals are the sums of the lines and shipping (D54).
+func price(items []Item, products map[string]Product, country, speed string,
+	shipping func(zone, speed string, grams int64) (gross int64, source string)) (Priced, error) {
 	p := Priced{Currency: currency}
 	var err error
+	var grams int64
 	goodsByRate := make(map[int]int64)
 	for i, it := range items {
 		prod, ok := products[it.SKU]
@@ -121,13 +126,15 @@ func price(items []Item, products map[string]Product, country, speed string, rat
 			UnitPriceGross: prod.UnitPriceGross, TaxRateBps: prod.TaxRateBps, Amounts: split(gross, prod.TaxRateBps)}
 		p.Lines = append(p.Lines, line)
 		goodsByRate[line.TaxRateBps] += line.Gross
+		grams += int64(prod.WeightGrams) * int64(it.Quantity)
 		if p.Totals, err = add(p.Totals, line.Amounts); err != nil {
 			return Priced{}, err
 		}
 	}
 	zone := zones[country]
-	p.Shipping = Shipping{Zone: zone, Speed: speed, RateSource: RateSourceFlat,
-		TaxBreakdown: splitShipping(rates[zone][speed], goodsByRate)}
+	gross, source := shipping(zone, speed, grams)
+	p.Shipping = Shipping{Zone: zone, Speed: speed, RateSource: source,
+		TaxBreakdown: splitShipping(gross, goodsByRate)}
 	for _, part := range p.Shipping.TaxBreakdown {
 		p.Shipping.Net += part.Net
 		p.Shipping.Tax += part.Tax

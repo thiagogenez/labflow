@@ -28,6 +28,9 @@ func TestEnv(t *testing.T) {
 		{"duration negative", map[string]string{"D": "-1s"}, func(e *config.Env) any { return e.Duration("D", time.Second) }, time.Second, "D must be a positive duration"},
 		{"url valid", map[string]string{"U": "http://psp:8080"}, func(e *config.Env) any { return e.URL("U").String() }, "http://psp:8080", ""},
 		{"url relative", map[string]string{"U": "psp:8080"}, func(e *config.Env) any { return e.URL("U") == nil }, true, "U must be an absolute http or https URL"},
+		{"url with a port no socket has", map[string]string{"U": "http://psp:65536"}, func(e *config.Env) any { return e.URL("U") == nil }, true, "U must have a port from 1 to 65535"},
+		{"url with port 0", map[string]string{"U": "http://psp:0"}, func(e *config.Env) any { return e.URL("U") == nil }, true, "U must have a port from 1 to 65535"},
+		{"url without a host", map[string]string{"U": "http://:8080"}, func(e *config.Env) any { return e.URL("U") == nil }, true, "U must be an absolute http or https URL"},
 		{"url with credentials", map[string]string{"U": "http://user:s3cret@psp:8080"}, func(e *config.Env) any { return e.URL("U") == nil }, true, "U must not carry credentials"},
 		{"check fails", nil, func(e *config.Env) any { e.Check(false, "keys must differ"); return nil }, nil, "keys must differ"},
 	}

@@ -55,16 +55,20 @@ type CheckoutRequest struct {
 type Service struct {
 	store    *Store
 	payments *Payments
+	quotes   *ShippingQuotes
 	rates    FlatRates
 	log      *slog.Logger
 }
 
-// NewService wires the store, the payment-api client and the flat rates.
-func NewService(store *Store, payments *Payments, rates FlatRates, log *slog.Logger) *Service {
-	return &Service{store: store, payments: payments, rates: rates, log: log}
+// NewService wires the store, the payment-api and shipping-api clients and
+// the flat rates.
+func NewService(store *Store, payments *Payments, quotes *ShippingQuotes, rates FlatRates, log *slog.Logger) *Service {
+	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, log: log}
 }
 
-// Quote prices the items for a destination, storing nothing.
+// Quote prices the items for a destination, storing nothing. Shipping costs
+// what shipping-api quotes, or the flat rate when it gives no usable answer
+// in time (D55). Checkout prices through here too, so both fall back alike.
 func (s *Service) Quote(ctx context.Context, req QuoteRequest) (Priced, error) {
 	skus := make([]string, len(req.Items))
 	for i, it := range req.Items {
@@ -74,7 +78,12 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (Priced, error) {
 	if err != nil {
 		return Priced{}, err
 	}
-	return price(req.Items, products, req.Country, req.Speed, s.rates)
+	return price(req.Items, products, req.Country, req.Speed, func(zone, speed string, grams int64) (int64, string) {
+		if gross, err := s.quotes.Gross(ctx, zone, speed, grams); err == nil {
+			return gross, RateSourceQuote
+		}
+		return s.rates.flat(zone, speed, grams)
+	})
 }
 
 // Checkout records the order under the idempotency key and charges it unless
