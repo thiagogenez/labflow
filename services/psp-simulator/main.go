@@ -110,7 +110,7 @@ func serve(ctx context.Context) error {
 func cards(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("cards", flag.ContinueOnError)
 	brand := fs.String("brand", string(card.Visa), "visa, mastercard or amex")
-	outcome := fs.String("outcome", string(card.Approve), "approve, decline, slow, pending or pending_decline")
+	outcome := fs.String("outcome", string(card.Approve), "approve, decline, slow, pending, pending_decline, pending_uncancelable, pending_late, refund_pending or refund_failed")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

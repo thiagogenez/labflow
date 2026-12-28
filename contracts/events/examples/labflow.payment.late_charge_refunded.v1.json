@@ -1,0 +1,15 @@
+{
+  "specversion": "1.0",
+  "id": "01a2885e-9c1f-7d3a-b4c2-6f0e1d2c3b4a",
+  "source": "/payment-api",
+  "type": "labflow.payment.late_charge_refunded.v1",
+  "subject": "01a1f874-3be8-7fa4-95f5-868d7d69c709",
+  "time": "2026-11-20T10:47:02.481Z",
+  "datacontenttype": "application/json",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-7a085853722dc6d2-01",
+  "data": {
+    "order_id": "01a1f874-3be8-7fa4-95f5-868d7d69c709",
+    "amount": 18140,
+    "currency": "EUR"
+  }
+}

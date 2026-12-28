@@ -14,8 +14,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/thiagogenez/labflow/libs/go/httpclient"
 	"github.com/thiagogenez/labflow/libs/go/idempotency"
 )
 
@@ -62,9 +62,11 @@ type Payments struct {
 	client *http.Client
 }
 
-// NewPayments returns a client whose every call, body included, is bounded by paymentTimeout.
+// NewPayments returns a client whose every call, body included, is bounded
+// by paymentTimeout. It follows no redirect, so the payment token and the
+// charge go to no other host.
 func NewPayments(base *url.URL) *Payments {
-	return &Payments{base: base, client: &http.Client{Timeout: paymentTimeout, Transport: otelhttp.NewTransport(http.DefaultTransport)}}
+	return &Payments{base: base, client: httpclient.New(paymentTimeout)}
 }
 
 // Pay charges the order's token for its total. The order ID is the
@@ -125,7 +127,7 @@ func (p *Payments) pay(ctx context.Context, o Order) (paymentResult, error) {
 		// fix: an error worth alerting on.
 		return paymentResult{}, fmt.Errorf("payment-api rejected the payment request with %d", resp.StatusCode)
 	}
-	// 409 (a concurrent call with this key), 5xx, and a 201, 202 or 402 that
-	// does not match the order leave the charge unknown.
+	// 409 (a concurrent call with this key), 5xx, a redirect, and a 201, 202
+	// or 402 that does not match the order leave the charge unknown.
 	return paymentResult{}, fmt.Errorf("%w: payment-api returned %d", errUnknownOutcome, resp.StatusCode)
 }

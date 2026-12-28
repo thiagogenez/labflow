@@ -27,8 +27,10 @@ import (
 
 const (
 	readinessTimeout = 2 * time.Second
-	// requestTimeout bounds a request's own work, below the 30 s write
-	// timeout; work a handler detaches on purpose sets its own limit.
+	// requestTimeout sets the deadline of every admitted request, below the
+	// 30 s write timeout: its context ends then, and work detached from the
+	// client keeps the deadline (idempotency.Middleware). The body is read by
+	// then too: the 15 s read timeout started before the request was admitted.
 	requestTimeout = 20 * time.Second
 )
 
@@ -56,13 +58,18 @@ type Config struct {
 	Public bool
 }
 
-// ConfigFromEnv reads HTTP_ADDR, SHUTDOWN_DELAY and SHUTDOWN_TIMEOUT.
+// ConfigFromEnv reads HTTP_ADDR, SHUTDOWN_DELAY and SHUTDOWN_TIMEOUT. The
+// drain may not be shorter than a request's limit: a request admitted just
+// before it would outlive it.
 func ConfigFromEnv(e *config.Env) Config {
-	return Config{
+	cfg := Config{
 		Addr:            e.String("HTTP_ADDR", ":8080"),
 		ShutdownDelay:   e.Duration("SHUTDOWN_DELAY", 5*time.Second),
 		ShutdownTimeout: e.Duration("SHUTDOWN_TIMEOUT", 20*time.Second),
 	}
+	e.Check(cfg.ShutdownTimeout >= requestTimeout,
+		fmt.Sprintf("SHUTDOWN_TIMEOUT must be at least %s, the limit of one request", requestTimeout))
+	return cfg
 }
 
 // Check reports whether a dependency the service needs is available.
@@ -75,7 +82,8 @@ type Server struct {
 	srv          *http.Server
 	checks       []Check
 	shuttingDown atomic.Bool
-	addr         atomic.Value // the bound address, once listening
+	drainEnd     atomic.Pointer[time.Time] // when the drain ends, once it has started
+	addr         atomic.Value              // the bound address, once listening
 }
 
 // New builds a server around the service's routes. Requests other than the
@@ -132,7 +140,11 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("http server: %w", err)
 	case <-time.After(s.cfg.ShutdownDelay):
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.ShutdownTimeout)
+	// A request admitted from here on, on a connection accepted just before,
+	// ends with the drain (see observe).
+	end := time.Now().Add(s.cfg.ShutdownTimeout)
+	s.drainEnd.Store(&end)
+	sctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), end)
 	defer cancel()
 	if err := s.srv.Shutdown(sctx); err != nil {
 		return fmt.Errorf("graceful shutdown: %w", err)
@@ -161,13 +173,19 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// observe records metrics and one log line per request, after the router has
-// set the route pattern, and turns a panic into a 500 response.
+// observe gives the request its one deadline, requestTimeout from now or the
+// end of the drain if that comes first, so that no admitted request outlives
+// the drain. It records metrics and one log line per request, after the
+// router has set the route pattern, and turns a panic into a 500 response.
 func (s *Server) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+		deadline := start.Add(requestTimeout)
+		if end := s.drainEnd.Load(); end != nil && end.Before(deadline) {
+			deadline = *end
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
 		inner := r.WithContext(ctx)
 		defer func() {

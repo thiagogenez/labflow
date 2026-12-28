@@ -44,6 +44,7 @@ secrets:
   psp-secret-key: { file: ./.secrets/psp-secret-key }
   order-token-key: { file: ./.secrets/order-token-key }
   rabbitmq-order-api: { file: ./.secrets/rabbitmq-order-api }
+  rabbitmq-payment-api: { file: ./.secrets/rabbitmq-payment-api }
   rabbitmq-email-worker: { file: ./.secrets/rabbitmq-email-worker }
   rabbitmq-definitions.json: { file: ./.secrets/rabbitmq-definitions.json }
   mailpit-email-worker: { file: ./.secrets/mailpit-email-worker }
@@ -162,7 +163,8 @@ services:
   psp-simulator:
     <<: *hardening
     image: labflow/psp-simulator:local
-    stop_grace_period: 30s # > SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT, as in Kubernetes
+    # > SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT + the 5 seconds the last spans may take
+    stop_grace_period: 40s
     build:
       <<: *go-build
       args: { SERVICE: psp-simulator }
@@ -198,7 +200,8 @@ services:
   payment-api:
     <<: *hardening
     image: labflow/payment-api:local
-    stop_grace_period: 30s # > SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT, as in Kubernetes
+    # > SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT + the 5 seconds the last spans may take
+    stop_grace_period: 40s
     build:
       <<: *go-build
       args: { SERVICE: payment-api }
@@ -208,14 +211,20 @@ services:
       DATABASE_PASSWORD_FILE: /run/secrets/payment-app
       PSP_BASE_URL: http://psp-simulator:8080
       PSP_SECRET_KEY_FILE: /run/secrets/psp-secret-key
+      BROKER: rabbitmq
+      RABBITMQ_URL: amqp://payment-api@rabbitmq:5672/labflow
+      RABBITMQ_PASSWORD_FILE: /run/secrets/rabbitmq-payment-api
     labels: *secrets-generation
-    secrets: [payment-app, psp-secret-key]
+    secrets: [payment-app, psp-secret-key, rabbitmq-payment-api]
     ports:
       - "127.0.0.1:8081:8080"
     healthcheck: *healthcheck
     depends_on:
       payment-api-migrate: { condition: service_completed_successfully }
       psp-simulator: { condition: service_healthy }
+      # Started, not healthy: payments work without the broker, and the
+      # outbox relay retries until RabbitMQ answers.
+      rabbitmq: { condition: service_started }
 
   # Only order-api calls shipping-api: its port is published on this host for
   # curl alone. It has no database and no secret; its rate cards are a file in
@@ -273,7 +282,8 @@ services:
   order-api:
     <<: *hardening
     image: labflow/order-api:local
-    stop_grace_period: 30s # > SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT, as in Kubernetes
+    # > SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT + the 5 seconds the last spans may take
+    stop_grace_period: 40s
     build:
       <<: *go-build
       args: { SERVICE: order-api }

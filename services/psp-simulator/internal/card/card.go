@@ -3,7 +3,8 @@
 //
 // The simulated outcome of a charge comes from fictitious test BINs: a brand
 // prefix (400000 Visa, 510000 Mastercard, 370000 American Express) followed by
-// two digits that choose the outcome. Any other valid number is approved.
+// two digits that choose the outcome. Any other valid number is approved, and
+// so are its refunds.
 package card
 
 import (
@@ -25,7 +26,8 @@ const (
 	Amex       Brand = "amex"
 )
 
-// Outcome is what the simulator does with a charge on the card.
+// Outcome is what the simulator does with a charge on the card, or with a
+// refund of that charge.
 type Outcome string
 
 // Simulated outcomes.
@@ -35,11 +37,22 @@ const (
 	Slow           Outcome = "slow"            // approved after a delay, to exercise client timeouts
 	Pending        Outcome = "pending"         // pending, approved later
 	PendingDecline Outcome = "pending_decline" // pending, refused later
+	// PendingUncancelable is pending and refuses a cancellation, approved later.
+	PendingUncancelable Outcome = "pending_uncancelable"
+	// PendingLate is pending and accepts a cancellation, yet is approved later
+	// all the same: it imitates a provider that reports a capture after
+	// acknowledging the cancellation.
+	PendingLate   Outcome = "pending_late"
+	RefundPending Outcome = "refund_pending" // approved; a refund of the charge is pending, completed later
+	RefundFailed  Outcome = "refund_failed"  // approved; a refund of the charge fails
 )
 
 var (
 	testPrefix = map[Brand]string{Visa: "400000", Mastercard: "510000", Amex: "370000"}
-	outcomes   = map[Outcome]string{Approve: "00", Decline: "95", Slow: "10", Pending: "30", PendingDecline: "31"}
+	outcomes   = map[Outcome]string{
+		Approve: "00", Decline: "95", Slow: "10", Pending: "30", PendingDecline: "31",
+		PendingUncancelable: "32", PendingLate: "33", RefundPending: "40", RefundFailed: "41",
+	}
 	// Accepted lengths per brand; the first one is what Generate produces.
 	lengths   = map[Brand][]int{Visa: {16, 13, 19}, Mastercard: {16}, Amex: {15}}
 	cvcLength = map[Brand]int{Visa: 3, Mastercard: 3, Amex: 4}

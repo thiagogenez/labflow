@@ -1,7 +1,8 @@
 // Package psp serves the simulated payment provider's API, shaped like a
 // card processor's: the browser exchanges card details for a single-use token
 // with the publishable key, and the merchant charges the token with the
-// secret key and an Idempotency-Key.
+// secret key and an Idempotency-Key. With the secret key the merchant also
+// cancels a charge that is still pending and refunds one that succeeded.
 package psp
 
 import (
@@ -24,8 +25,9 @@ import (
 const (
 	// maxAmount is the largest integer every JSON parser reads exactly (RFC 7493).
 	maxAmount = 1<<53 - 1
-	// ChargeTimeout bounds a charge's work once the caller has stopped
-	// waiting; with the 5 s to store the outcome it fits the 20 s shutdown drain.
+	// ChargeTimeout bounds a charge's work, which goes on when the caller
+	// stops waiting; the request's deadline ends it sooner if less time is
+	// left (idempotency.Middleware).
 	ChargeTimeout = 15 * time.Second
 )
 
@@ -33,6 +35,14 @@ var (
 	charges = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "psp_charges_total",
 		Help: "Charges created, by status at creation.",
+	}, []string{"status"})
+	cancellations = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "psp_charge_cancellations_total",
+		Help: "Charge cancellations requested, by result.",
+	}, []string{"result"})
+	refunds = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "psp_refunds_total",
+		Help: "Refunds created, by status at creation.",
 	}, []string{"status"})
 	currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)
 )
@@ -42,7 +52,7 @@ type Config struct {
 	PublishableKey string
 	SecretKey      string
 	SlowDelay      time.Duration // processing time of the "slow" test cards
-	PendingDelay   time.Duration // time until a pending charge settles
+	PendingDelay   time.Duration // time until a pending charge or refund settles
 }
 
 type handler struct {
@@ -57,6 +67,9 @@ func Register(mux *http.ServeMux, store *Store, idem *idempotency.Store, log *sl
 	mux.Handle("POST /v1/tokens", bearer(cfg.PublishableKey, http.HandlerFunc(h.createToken)))
 	mux.Handle("POST /v1/charges", bearer(cfg.SecretKey, idem.Middleware(http.HandlerFunc(h.createCharge))))
 	mux.Handle("GET /v1/charges/{id}", bearer(cfg.SecretKey, http.HandlerFunc(h.getCharge)))
+	mux.Handle("POST /v1/charges/{id}/cancel", bearer(cfg.SecretKey, http.HandlerFunc(h.cancelCharge)))
+	mux.Handle("POST /v1/refunds", bearer(cfg.SecretKey, idem.Middleware(http.HandlerFunc(h.createRefund))))
+	mux.Handle("GET /v1/refunds/{id}", bearer(cfg.SecretKey, http.HandlerFunc(h.getRefund)))
 }
 
 type tokenRequest struct {
@@ -123,8 +136,9 @@ func (h *handler) createCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A real provider finishes a charge even when the caller has stopped
-	// waiting, so the work below outlives the client connection, within limits.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), ChargeTimeout)
+	// waiting: the middleware detached the request from the client and kept
+	// its deadline, which the limit here only shortens.
+	ctx, cancel := context.WithTimeout(r.Context(), ChargeTimeout)
 	defer cancel()
 	outcome, err := h.store.Outcome(ctx, req.Token)
 	if errors.Is(err, errUnknownToken) {
@@ -180,6 +194,102 @@ func (h *handler) getCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	api.WriteJSON(w, http.StatusOK, c)
+}
+
+// cancelCharge is safe to repeat without an Idempotency-Key: the answer
+// depends only on the charge's state, which the charge in a refusal shows.
+func (h *handler) cancelCharge(w http.ResponseWriter, r *http.Request) {
+	c, canceled, err := h.store.CancelCharge(r.Context(), r.PathValue("id"))
+	if errors.Is(err, errNotFound) {
+		api.Error(w, r, http.StatusNotFound, "no such charge")
+		return
+	}
+	if err != nil {
+		h.fail(w, r, "cancel charge", err)
+		return
+	}
+	var code, detail string
+	switch c.Status {
+	case StatusCanceled:
+		result := "already_canceled"
+		if canceled {
+			result = "canceled"
+		}
+		cancellations.WithLabelValues(result).Inc()
+		api.WriteJSON(w, http.StatusOK, c)
+		return
+	case StatusSucceeded:
+		code, detail = "charge_already_succeeded", "the charge succeeded: refund it instead"
+	case StatusFailed:
+		code, detail = "charge_already_failed", "the charge failed: there is nothing to cancel"
+	default:
+		code, detail = "charge_not_cancelable", "the charge is being processed and cannot be canceled now"
+	}
+	cancellations.WithLabelValues(code).Inc()
+	api.WriteProblem(w, r, http.StatusBadRequest, detail, map[string]any{"code": code, "charge": c})
+}
+
+type refundRequest struct {
+	Charge string `json:"charge"`
+	Amount int64  `json:"amount"`
+}
+
+func (h *handler) createRefund(w http.ResponseWriter, r *http.Request) {
+	var req refundRequest
+	if err := api.DecodeJSON(w, r, &req); err != nil {
+		api.Error(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	switch {
+	case req.Amount <= 0 || req.Amount > maxAmount:
+		badRequest(w, r, "invalid_amount", "amount must be a positive integer in minor units")
+		return
+	case req.Charge == "" || len(req.Charge) > 255 || !api.Printable(req.Charge):
+		badRequest(w, r, "invalid_charge", "charge is required")
+		return
+	}
+	ref, created, err := h.store.CreateRefund(r.Context(), RefundRequest{
+		Charge: req.Charge, IdempotencyKey: idempotency.KeyFrom(r.Context()), Amount: req.Amount,
+	}, h.cfg.PendingDelay)
+	switch {
+	case errors.Is(err, errNotFound):
+		badRequest(w, r, "invalid_charge", "no such charge")
+		return
+	case errors.Is(err, errNotRefundable):
+		badRequest(w, r, "charge_not_refundable", "only a succeeded charge can be refunded")
+		return
+	case errors.Is(err, errExceedsCharge):
+		badRequest(w, r, "refund_exceeds_charge", "the refunds of a charge cannot exceed its amount")
+		return
+	case errors.Is(err, errKeyReused):
+		api.Error(w, r, http.StatusUnprocessableEntity, "this Idempotency-Key was used with a different request")
+		return
+	case err != nil:
+		h.fail(w, r, "create refund", err)
+		return
+	}
+	if created {
+		refunds.WithLabelValues(ref.Status).Inc()
+	}
+	if ref.Status == StatusFailed {
+		api.WriteProblem(w, r, http.StatusPaymentRequired, "the refund failed",
+			map[string]any{"code": "refund_failed", "failure_code": ref.FailureCode, "refund": ref.ID})
+		return
+	}
+	api.WriteJSON(w, http.StatusCreated, ref)
+}
+
+func (h *handler) getRefund(w http.ResponseWriter, r *http.Request) {
+	ref, err := h.store.Refund(r.Context(), r.PathValue("id"))
+	if errors.Is(err, errNotFound) {
+		api.Error(w, r, http.StatusNotFound, "no such refund")
+		return
+	}
+	if err != nil {
+		h.fail(w, r, "read refund", err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, ref)
 }
 
 func (h *handler) fail(w http.ResponseWriter, r *http.Request, op string, err error) {

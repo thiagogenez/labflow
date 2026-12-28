@@ -91,6 +91,15 @@ repos:
           - --schemafile
           - contracts/events/labflow.order.placed.v1.schema.json
           - contracts/events/examples/labflow.order.placed.v1.json
+      - id: check-jsonschema
+        alias: check-late-charge-refunded
+        name: payment.late_charge_refunded example matches its schema
+        files: ^contracts/events/
+        pass_filenames: false
+        args:
+          - --schemafile
+          - contracts/events/labflow.payment.late_charge_refunded.v1.schema.json
+          - contracts/events/examples/labflow.payment.late_charge_refunded.v1.json
 
   # golangci-lint runs once per Go module (scripts/lint_go_modules.sh); the
   # hook only pins and builds the binary.

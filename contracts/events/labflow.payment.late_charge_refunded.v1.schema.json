@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "labflow.payment.late_charge_refunded.v1",
+  "description": "The card provider charged an order after confirming that its payment was cancelled, and the refund of the full charge is now confirmed: by the provider, or by a person who saw that the customer has the money back. The amount is an integer in minor units of the currency. The event carries no customer data: payment-api holds none.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "properties": {
+    "type": { "const": "labflow.payment.late_charge_refunded.v1" },
+    "source": { "const": "/payment-api" },
+    "subject": { "description": "Equal to data.order_id." },
+    "time": { "description": "When payment-api learnt that the refund was confirmed, in UTC." },
+    "data": {
+      "type": "object",
+      "required": ["order_id", "amount", "currency"],
+      "properties": {
+        "order_id": { "$ref": "envelope.schema.json#/$defs/uuid7" },
+        "amount": {
+          "description": "The refunded amount, which is the whole late charge. At most 2^53 - 1, the largest integer every JSON parser reads exactly (RFC 7493).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "currency": {
+          "description": "ISO 4217 code. EUR is the only currency; adding one is an incompatible change (a new major type), as in labflow.order.placed.v1.",
+          "const": "EUR"
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

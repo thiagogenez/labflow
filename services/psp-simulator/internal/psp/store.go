@@ -13,21 +13,39 @@ import (
 	"github.com/thiagogenez/labflow/services/psp-simulator/internal/card"
 )
 
-// Charge statuses.
+// Charge and refund statuses; only a charge can be canceled.
 const (
 	StatusPending   = "pending"
 	StatusSucceeded = "succeeded"
 	StatusFailed    = "failed"
+	StatusCanceled  = "canceled"
 )
 
-// The only decline the simulator produces.
-const declineCode = "insufficient_funds"
+const (
+	// The only decline the simulator produces.
+	declineCode = "insufficient_funds"
+	// The only refund failure the simulator produces.
+	refundFailureCode = "expired_or_canceled_card"
+	// settleDue settles the charge $1 once its time has come: a pending
+	// charge always, and a canceled one only if it was paid with a card of the
+	// outcome $3, which imitates a provider that reports a capture after
+	// acknowledging the cancellation. $2 is the failure code of a charge that
+	// settles as failed.
+	settleDue = `UPDATE charges c
+		SET status = c.resolves_to,
+		    failure_code = CASE WHEN c.resolves_to = 'failed' THEN $2 END
+		FROM tokens t
+		WHERE c.id = $1 AND t.id = c.token_id AND c.resolve_at <= now()
+		  AND (c.status = 'pending' OR (c.status = 'canceled' AND t.outcome = $3))`
+)
 
 var (
-	errUnknownToken = errors.New("unknown token")
-	errTokenUsed    = errors.New("token already used")
-	errKeyReused    = errors.New("idempotency key already used for a different charge")
-	errNotFound     = errors.New("charge not found")
+	errUnknownToken  = errors.New("unknown token")
+	errTokenUsed     = errors.New("token already used")
+	errKeyReused     = errors.New("idempotency key already used for a different request")
+	errNotFound      = errors.New("not found")
+	errNotRefundable = errors.New("only a succeeded charge can be refunded")
+	errExceedsCharge = errors.New("refunds would exceed the charge")
 )
 
 // Token is a single-use reference to a card.
@@ -65,7 +83,26 @@ type ChargeRequest struct {
 	Metadata       map[string]string
 }
 
-// Store persists tokens and charges.
+// Refund returns part or all of a succeeded charge to the card.
+type Refund struct {
+	ID          string    `json:"id"`
+	Object      string    `json:"object"`
+	Charge      string    `json:"charge"`
+	Amount      int64     `json:"amount"`
+	Currency    string    `json:"currency"`
+	Status      string    `json:"status"`
+	FailureCode string    `json:"failure_code,omitempty"`
+	Created     time.Time `json:"created"`
+}
+
+// RefundRequest is a merchant's request to refund a charge.
+type RefundRequest struct {
+	Charge         string
+	IdempotencyKey string
+	Amount         int64
+}
+
+// Store persists tokens, charges and refunds.
 type Store struct{ pool *pgxpool.Pool }
 
 // NewStore wraps a pool.
@@ -100,7 +137,7 @@ func (s *Store) CreateCharge(ctx context.Context, req ChargeRequest, outcome car
 	switch outcome {
 	case card.Decline:
 		c.Status, c.FailureCode = StatusFailed, declineCode
-	case card.Pending, card.PendingDecline:
+	case card.Pending, card.PendingDecline, card.PendingUncancelable, card.PendingLate:
 		c.Status = StatusPending
 		final := StatusSucceeded
 		if outcome == card.PendingDecline {
@@ -143,12 +180,9 @@ func (s *Store) CreateCharge(ctx context.Context, req ChargeRequest, outcome car
 	return existing, false, err
 }
 
-// Charge returns a charge, settling it first if it was pending and its time has come.
+// Charge returns a charge, settling it first if its time has come (see settleDue).
 func (s *Store) Charge(ctx context.Context, id string) (Charge, error) {
-	if _, err := s.pool.Exec(ctx, `UPDATE charges
-		SET status = resolves_to,
-		    failure_code = CASE WHEN resolves_to = 'failed' THEN $2 END
-		WHERE id = $1 AND status = 'pending' AND resolve_at <= now()`, id, declineCode); err != nil {
+	if _, err := s.pool.Exec(ctx, settleDue, id, declineCode, card.PendingLate); err != nil {
 		return Charge{}, err
 	}
 	c := Charge{Object: "charge"}
@@ -169,4 +203,126 @@ func (s *Store) Charge(ctx context.Context, id string) (Charge, error) {
 		return Charge{}, err
 	}
 	return c, nil
+}
+
+// CancelCharge cancels the charge if it is pending, not yet due to settle and
+// not paid with a card whose charges cannot be canceled. It returns the charge
+// as it then stands, settled first if its time had come, and whether this
+// call canceled it. A canceled charge never settles, except one paid with a
+// card.PendingLate card (see settleDue).
+func (s *Store) CancelCharge(ctx context.Context, id string) (Charge, bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE charges c SET status = 'canceled' FROM tokens t
+		WHERE c.id = $1 AND t.id = c.token_id AND c.status = 'pending' AND c.resolve_at > now() AND t.outcome <> $2`,
+		id, card.PendingUncancelable)
+	if err != nil {
+		return Charge{}, false, err
+	}
+	c, err := s.Charge(ctx, id)
+	return c, tag.RowsAffected() == 1, err
+}
+
+// CreateRefund refunds part or all of a succeeded charge and reports whether
+// it created the refund. The card that paid the charge decides the refund's
+// status. Repeating the same request with the same idempotency key returns
+// the refund it created, and the key with a different request fails with
+// errKeyReused, as for a charge. An unknown charge fails with errNotFound,
+// one that has not succeeded with errNotRefundable, and a refund that would
+// take the charge's refunds beyond its amount with errExceedsCharge.
+func (s *Store) CreateRefund(ctx context.Context, req RefundRequest, pendingDelay time.Duration) (Refund, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Refund{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // a no-op after Commit
+
+	if _, err := tx.Exec(ctx, settleDue, req.Charge, declineCode, card.PendingLate); err != nil {
+		return Refund{}, false, err
+	}
+	// The row lock makes the refunds of one charge run one at a time, so two
+	// of them cannot both fit the same remaining amount.
+	r := Refund{ID: "re_" + rand.Text(), Object: "refund", Charge: req.Charge, Amount: req.Amount}
+	var chargeAmount int64
+	var chargeStatus string
+	var outcome card.Outcome
+	err = tx.QueryRow(ctx, `SELECT c.amount, c.currency, c.status, t.outcome
+		FROM charges c JOIN tokens t ON t.id = c.token_id WHERE c.id = $1 FOR UPDATE OF c`,
+		req.Charge).Scan(&chargeAmount, &r.Currency, &chargeStatus, &outcome)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Refund{}, false, errNotFound
+	}
+	if err != nil {
+		return Refund{}, false, err
+	}
+
+	var id string
+	var same bool
+	err = tx.QueryRow(ctx, `SELECT id, charge_id = $2 AND amount = $3 FROM refunds WHERE idempotency_key = $1`,
+		req.IdempotencyKey, req.Charge, req.Amount).Scan(&id, &same)
+	switch {
+	case err == nil && !same:
+		return Refund{}, false, errKeyReused
+	case err == nil:
+		// Released first: the read below uses another connection.
+		if err := tx.Rollback(ctx); err != nil {
+			return Refund{}, false, err
+		}
+		existing, err := s.Refund(ctx, id)
+		return existing, false, err
+	case !errors.Is(err, pgx.ErrNoRows):
+		return Refund{}, false, err
+	}
+
+	if chargeStatus != StatusSucceeded {
+		return Refund{}, false, errNotRefundable
+	}
+	var refunded int64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(amount), 0) FROM refunds WHERE charge_id = $1 AND status <> 'failed'`,
+		req.Charge).Scan(&refunded); err != nil {
+		return Refund{}, false, err
+	}
+	if req.Amount > chargeAmount-refunded {
+		return Refund{}, false, errExceedsCharge
+	}
+
+	switch outcome {
+	case card.RefundPending:
+		r.Status = StatusPending
+	case card.RefundFailed:
+		r.Status, r.FailureCode = StatusFailed, refundFailureCode
+	default:
+		r.Status = StatusSucceeded
+	}
+	// Since the lookup above, only a request for another charge can have
+	// taken this key: this charge's lock holds back every other.
+	err = tx.QueryRow(ctx, `INSERT INTO refunds (id, charge_id, idempotency_key, amount, status, failure_code, resolve_at)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), now() + make_interval(secs => $7))
+		ON CONFLICT (idempotency_key) DO NOTHING RETURNING created_at`,
+		r.ID, req.Charge, req.IdempotencyKey, req.Amount, r.Status, r.FailureCode, pendingDelay.Seconds()).Scan(&r.Created)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Refund{}, false, errKeyReused
+	}
+	if err != nil {
+		return Refund{}, false, err
+	}
+	return r, true, tx.Commit(ctx)
+}
+
+// Refund returns a refund, completing it first if it was pending and its time has come.
+func (s *Store) Refund(ctx context.Context, id string) (Refund, error) {
+	if _, err := s.pool.Exec(ctx, `UPDATE refunds SET status = 'succeeded'
+		WHERE id = $1 AND status = 'pending' AND resolve_at <= now()`, id); err != nil {
+		return Refund{}, err
+	}
+	r := Refund{Object: "refund"}
+	var failure *string
+	err := s.pool.QueryRow(ctx, `SELECT r.id, r.charge_id, r.amount, c.currency, r.status, r.failure_code, r.created_at
+		FROM refunds r JOIN charges c ON c.id = r.charge_id WHERE r.id = $1`,
+		id).Scan(&r.ID, &r.Charge, &r.Amount, &r.Currency, &r.Status, &failure, &r.Created)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Refund{}, errNotFound
+	}
+	if failure != nil {
+		r.FailureCode = *failure
+	}
+	return r, err
 }
