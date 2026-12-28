@@ -21,9 +21,9 @@ import (
 const (
 	maxLines    = 50 // D60
 	maxQuantity = 99 // D60
-	// checkoutTimeout bounds a checkout once the client has stopped waiting;
-	// with the 5 s to store the idempotent response and a margin for reading
-	// the request, it fits the 20 s shutdown drain.
+	// checkoutTimeout bounds a checkout's work, which goes on when the client
+	// stops waiting; the request's deadline ends it sooner if less time is
+	// left (idempotency.Middleware).
 	checkoutTimeout = 12 * time.Second
 )
 
@@ -71,8 +71,10 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		api.Error(w, r, http.StatusBadRequest, msg)
 		return
 	}
-	// A charge must be recorded even if the client stops waiting, within limits.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), checkoutTimeout)
+	// A charge must be recorded even if the client stops waiting: the
+	// middleware detached the request from the client and kept its deadline,
+	// which the limit here only shortens.
+	ctx, cancel := context.WithTimeout(r.Context(), checkoutTimeout)
 	defer cancel()
 	o, err := h.svc.Checkout(ctx, idempotency.KeyFrom(r.Context()), idempotency.FingerprintFrom(r.Context()), req)
 	var changed *errPriceChanged

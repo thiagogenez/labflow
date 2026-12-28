@@ -13,6 +13,8 @@ import (
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/thiagogenez/labflow/libs/go/config"
 )
 
 func newTestServer(routes *http.ServeMux, checks ...Check) *Server {
@@ -122,6 +124,85 @@ func TestShutdownDrainsInFlightRequests(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+}
+
+// Every admitted request gets one deadline: requestTimeout from its start,
+// or the end of the drain when it is admitted during the drain, so that none
+// outlives the drain (labflow-platform#28).
+func TestRequestDeadlineEndsWithTheDrain(t *testing.T) {
+	deadlines := make(chan time.Time, 1)
+	started, release := make(chan struct{}), make(chan struct{})
+	routes := http.NewServeMux()
+	routes.HandleFunc("GET /work", func(_ http.ResponseWriter, r *http.Request) {
+		d, _ := r.Context().Deadline()
+		deadlines <- d
+	})
+	routes.HandleFunc("GET /slow", func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	})
+	s := New(Config{Addr: "127.0.0.1:0", ShutdownTimeout: 5 * time.Second}, slog.New(slog.DiscardHandler), routes)
+
+	start := time.Now()
+	serve(s, http.MethodGet, "/work")
+	if d := <-deadlines; d.Before(start.Add(requestTimeout)) || d.After(time.Now().Add(requestTimeout)) {
+		t.Fatalf("deadline %s after the request started, want %s", d.Sub(start), requestTimeout)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- s.Run(ctx) }()
+	for s.addr.Load() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// A request in flight keeps the drain open.
+	slow := make(chan error)
+	go func() {
+		r, err := http.Get("http://" + s.addr.Load().(string) + "/slow")
+		if err == nil {
+			_ = r.Body.Close()
+		}
+		slow <- err
+	}()
+	<-started
+	cancel()
+	for s.drainEnd.Load() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	serve(s, http.MethodGet, "/work") // admitted during the drain
+	if d, end := <-deadlines, *s.drainEnd.Load(); !d.Equal(end) || time.Until(end) > 5*time.Second {
+		t.Fatalf("deadline in %s for a request admitted during a drain ending in %s", time.Until(d), time.Until(end))
+	}
+	close(release)
+	if err := <-slow; err != nil {
+		t.Fatalf("request in flight: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// A drain shorter than a request's limit could not outlast a request
+// admitted just before it.
+func TestConfigRejectsADrainShorterThanARequest(t *testing.T) {
+	tests := []struct {
+		timeout string
+		ok      bool
+	}{
+		{"", true},
+		{"20s", true},
+		{"19s", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.timeout, func(t *testing.T) {
+			t.Setenv("SHUTDOWN_TIMEOUT", tt.timeout)
+			env := config.FromEnviron()
+			ConfigFromEnv(env)
+			if err := env.Err(); (err == nil) != tt.ok || (err != nil && !strings.Contains(err.Error(), "SHUTDOWN_TIMEOUT")) {
+				t.Fatalf("SHUTDOWN_TIMEOUT=%q: %v, accepted %v", tt.timeout, err, tt.ok)
+			}
+		})
 	}
 }
 

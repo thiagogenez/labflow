@@ -22,6 +22,10 @@ const (
 	queue      = "email-worker"
 	deadLetter = "email-worker.dead-letter"
 	placed     = "labflow.order.placed.v1"
+	// orderQueue takes payment-api's events for order-api.
+	orderQueue         = "order-api"
+	orderDeadLetter    = "order-api.dead-letter"
+	lateChargeRefunded = "labflow.payment.late_charge_refunded.v1"
 )
 
 func TestMain(m *testing.M) { os.Exit(rabbitmqtest.Main(m.Run)) }
@@ -97,6 +101,32 @@ func TestPublishReportsEachMessage(t *testing.T) {
 				t.Errorf("next Publish: %v", errs[0])
 			}
 		})
+	}
+}
+
+// payment-api's event reaches order-api's queue and no other, and payment-api
+// may not publish order-api's routing keys, as order-api may not publish its
+// (D62, D70).
+func TestPaymentAPIPublishesOnlyPaymentEvents(t *testing.T) {
+	rabbitmqtest.Purge(t, queue, orderQueue)
+	p := rabbitmq.NewPublisher(rabbitmqtest.URL(t, "payment-api"), "test")
+	t.Cleanup(p.Close)
+	body := `{"specversion":"1.0","id":"late"}`
+	if errs := p.Publish(t.Context(), []rabbitmq.Message{{ID: "late", RoutingKey: lateChargeRefunded, Body: []byte(body)}}); errs[0] != nil {
+		t.Fatal(errs[0])
+	}
+	if d := rabbitmqtest.Get(t, orderQueue); d.MessageId != "late" || d.RoutingKey != lateChargeRefunded || string(d.Body) != body {
+		t.Errorf("delivery = %+v", d)
+	}
+	if _, delivered, err := rabbitmqtest.Admin(t).Get(queue, true); err != nil || delivered {
+		t.Errorf("the event reached %s (%t, %v), which has no binding for it", queue, delivered, err)
+	}
+	errs := p.Publish(t.Context(), []rabbitmq.Message{{ID: "forged", RoutingKey: placed, Body: []byte(`{}`)}})
+	if errs[0] == nil || !strings.Contains(errs[0].Error(), "ACCESS_REFUSED") {
+		t.Errorf("publishing %s as payment-api: %v, want ACCESS_REFUSED", placed, errs[0])
+	}
+	if _, delivered, err := rabbitmqtest.Admin(t).Get(queue, true); err != nil || delivered {
+		t.Errorf("payment-api's %s reached %s (%t, %v)", placed, queue, delivered, err)
 	}
 }
 
@@ -241,10 +271,11 @@ func TestDefinitionsPolicies(t *testing.T) {
 		t.Fatalf("%v: %s", err, out)
 	}
 	const week = 7 * 24 * 3600 * 1000.0
-	want := map[string]map[string]any{
-		queue: {"dead-letter-exchange": "labflow.dead-letter", "dead-letter-routing-key": queue, "dead-letter-strategy": "at-least-once",
-			"overflow": "reject-publish", "max-length": 100000.0, "delivery-limit": 5.0, "message-ttl": week},
-		deadLetter: {"overflow": "reject-publish", "max-length": 100000.0, "message-ttl": week},
+	want := map[string]map[string]any{}
+	for consumer, dead := range map[string]string{queue: deadLetter, orderQueue: orderDeadLetter} {
+		want[consumer] = map[string]any{"dead-letter-exchange": "labflow.dead-letter", "dead-letter-routing-key": consumer, "dead-letter-strategy": "at-least-once",
+			"overflow": "reject-publish", "max-length": 100000.0, "delivery-limit": 5.0, "message-ttl": week}
+		want[dead] = map[string]any{"overflow": "reject-publish", "max-length": 100000.0, "message-ttl": week}
 	}
 	for _, q := range queues {
 		if !reflect.DeepEqual(q.Definition, want[q.Name]) {
@@ -285,10 +316,16 @@ func TestDeliveryLimitDeadLettersTheMessage(t *testing.T) {
 	}
 }
 
-// The producer may only publish: it cannot change the topology or read a
+// A producer may only publish: it cannot change the topology or read a
 // queue, so it can neither silence nor receive another service's events (D70).
 func TestProducerCannotChangeTheTopologyOrRead(t *testing.T) {
-	conn, err := amqp.Dial(rabbitmqtest.URL(t, "order-api"))
+	for _, producer := range []string{"order-api", "payment-api"} {
+		t.Run(producer, func(t *testing.T) { producerCannotChangeTheTopologyOrRead(t, producer) })
+	}
+}
+
+func producerCannotChangeTheTopologyOrRead(t *testing.T, producer string) {
+	conn, err := amqp.Dial(rabbitmqtest.URL(t, producer))
 	if err != nil {
 		t.Fatal(err)
 	}

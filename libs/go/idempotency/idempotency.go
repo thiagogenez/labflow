@@ -2,15 +2,26 @@
 // httpapi draft) on top of PostgreSQL.
 //
 // The first request with a key runs the handler and stores its response; a
-// retry with the same key and body gets the stored response back. A retry
-// while the first request still runs gets 409, the same key with a different
-// body gets 422 and a request without a valid key gets 400.
+// retry with the same key and body gets the stored response back. Any
+// request with the key while its first request still runs gets 409, the same
+// key with a different body gets 422 once that request has an answer stored,
+// and a request without a valid key gets 400.
 //
 // The handler's own writes and the stored response are not one transaction:
 // if the process dies between them, the key's lease expires and a retry runs
 // the handler again. Handlers must therefore also be idempotent on their
 // natural key (an order ID, or the key itself via KeyFrom); this middleware
-// adds the HTTP semantics on top.
+// adds the HTTP semantics on top. A handler whose own record of a key
+// outlives the 24 hours here answers 422 itself to a different request with
+// that key; neither that answer nor a 400 is stored, so a request the
+// handler refuses never holds the key against the key's own request. If the
+// process dies before it lets such a key go, the key's own request takes it
+// over once the lease ends.
+//
+// The handler runs detached from the client: once the key is claimed, the
+// request is worked on and its outcome stored even if the client goes away.
+// Every phase still ends by the deadline of the request's context, which
+// libs/go/httpserver sets when it admits the request.
 package idempotency
 
 import (
@@ -26,9 +37,9 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/dunglas/httpsfv"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/thiagogenez/labflow/libs/go/api"
@@ -40,7 +51,8 @@ const (
 	Header = "Idempotency-Key"
 	// retention is how long a key is kept (D57).
 	retention = 24 * time.Hour
-	// writeTimeout bounds storing an outcome after the client has gone.
+	// writeTimeout bounds storing an outcome; the handler's work ends that
+	// long before the request's deadline, so storing fits inside it.
 	writeTimeout = 5 * time.Second
 )
 
@@ -87,10 +99,16 @@ func FingerprintFrom(ctx context.Context) []byte {
 	return c.fingerprint
 }
 
-// Quote encodes a key as a Structured Field String, the form the draft
-// requires clients to send.
+// Quote encodes a key as a Structured Field String (RFC 9651), the form the
+// draft requires clients to send. A String holds printable ASCII only: for a
+// key with any other character Quote returns "", which a server answers as a
+// missing key (400), instead of sending a key other than the one given.
 func Quote(key string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(key) + `"`
+	quoted, err := httpsfv.Marshal(httpsfv.NewItem(key))
+	if err != nil {
+		return ""
+	}
+	return quoted
 }
 
 // Middleware enforces the header on the wrapped handler.
@@ -129,16 +147,23 @@ func (s *Store) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		r = r.WithContext(context.WithValue(r.Context(), keyContext{}, claimed{key: key, fingerprint: fp}))
+		// From here the request no longer depends on the client. Reading the
+		// body and the claim above ran under the request's deadline; the
+		// handler's work ends writeTimeout before it and storing the outcome
+		// ends by it, so no phase gets a limit of its own to add up.
+		admitted := r.Context()
+		work, cancel := Detach(admitted, writeTimeout)
+		defer cancel()
+		r = r.WithContext(context.WithValue(work, keyContext{}, claimed{key: key, fingerprint: fp}))
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		rec := &recorder{header: http.Header{}, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		resp := &response{status: rec.status, contentType: rec.header.Get("Content-Type"), body: rec.body.Bytes()}
 
 		// The outcome is recorded even if the client has gone away.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), writeTimeout)
+		byDeadline, cancel := Detach(admitted, 0)
 		defer cancel()
-		if err := s.finish(ctx, key, owner, resp); err != nil {
+		if err := s.finish(byDeadline, key, owner, resp); err != nil {
 			s.log.ErrorContext(r.Context(), "idempotency outcome not stored; a retry will run the handler again", "error", err)
 		}
 		for k, v := range rec.header {
@@ -155,46 +180,39 @@ var (
 	bareKey      = regexp.MustCompile(`^[A-Za-z0-9._:~-]+$`)
 )
 
-// parseKey accepts one field holding a Structured Field String, as the draft
-// specifies, with any parameters ignored, or a bare value of URL-safe
-// characters, which many clients send.
+// Detach returns ctx without its cancellation, so work goes on when the
+// client leaves, and with its deadline, if it has one, moved earlier by
+// reserve. Middleware does this for the handler it wraps; a route without an
+// Idempotency-Key whose work must outlive its client calls it itself.
+func Detach(ctx context.Context, reserve time.Duration) (context.Context, context.CancelFunc) {
+	detached := context.WithoutCancel(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(detached, deadline.Add(-reserve))
+	}
+	return detached, func() {}
+}
+
+// parseKey accepts one field line holding a Structured Field Item (RFC 9651)
+// whose value is a String, as the draft specifies, with its parameters parsed
+// and then ignored, or a bare value of URL-safe characters, which many
+// clients send.
 func parseKey(values []string) (string, bool) {
 	if len(values) != 1 {
 		return "", false
 	}
-	v := strings.TrimSpace(values[0])
-	key, ok := v, bareKey.MatchString(v)
-	if strings.HasPrefix(v, `"`) {
-		var rest string
-		key, rest, ok = unquote(v)
-		ok = ok && (rest == "" || (rest[0] == ';' && !strings.Contains(rest, ",")))
-	}
-	return key, ok && key != "" && len(key) <= 255
-}
-
-// unquote decodes the RFC 9651 sf-string that v starts with: printable ASCII
-// between double quotes, where only \" and \\ are escapes. It returns the
-// value and what follows the closing quote.
-func unquote(v string) (string, string, bool) {
-	var b strings.Builder
-	for i := 1; i < len(v); i++ {
-		c := v[i]
-		switch {
-		case c == '"':
-			return b.String(), v[i+1:], true
-		case c == '\\':
-			i++
-			if i == len(v) || (v[i] != '"' && v[i] != '\\') {
-				return "", "", false
-			}
-			b.WriteByte(v[i])
-		case c < 0x20 || c > 0x7e:
-			return "", "", false
-		default:
-			b.WriteByte(c)
+	key := values[0]
+	if !bareKey.MatchString(key) {
+		item, err := httpsfv.UnmarshalItem(values)
+		if err != nil {
+			return "", false
+		}
+		// A Token, a Display String or any other type is not a String.
+		var isString bool
+		if key, isString = item.Value.(string); !isString {
+			return "", false
 		}
 	}
-	return "", "", false
+	return key, key != "" && len(key) <= 255
 }
 
 // claim takes the key for this request, or returns the stored response of a
@@ -230,7 +248,7 @@ func (s *Store) claim(ctx context.Context, key string, fp []byte, owner string) 
 		return nil, err
 	}
 	switch {
-	case !bytes.Equal(storedFP, fp):
+	case completed && !bytes.Equal(storedFP, fp):
 		return nil, errMismatch
 	case completed:
 		resp.status = *status
@@ -239,24 +257,34 @@ func (s *Store) claim(ctx context.Context, key string, fp []byte, owner string) 
 		}
 		return &resp, nil
 	case !expired:
+		// Whatever request holds the key: one the handler refuses lets it go.
 		return nil, errInFlight
 	}
-	// The previous holder died or overran its lease: take the key over.
-	if _, err := tx.Exec(ctx, `UPDATE idempotency_keys SET owner = $2, locked_until = now() + make_interval(secs => $3)
-		WHERE key = $1`, key, owner, s.Lease.Seconds()); err != nil {
+	// The previous holder died or overran its lease: take the key over, with
+	// this request's fingerprint. The holder stored no answer, so it may be a
+	// different request that the handler refused and could not let go of.
+	// The key's 24 hours start again, or the janitor could delete a row older
+	// than that under the request now working on it.
+	if _, err := tx.Exec(ctx, `UPDATE idempotency_keys SET owner = $2, fingerprint = $4, created_at = now(),
+			locked_until = now() + make_interval(secs => $3)
+		WHERE key = $1`, key, owner, s.Lease.Seconds(), fp); err != nil {
 		return nil, err
 	}
 	return nil, tx.Commit(ctx)
 }
 
-// finish stores a final response, or releases the key after a server error so
-// the client can retry. Only the current owner may do either.
+// finish stores a final response, or releases the key: after a server error,
+// so the client can retry; after a 422, with which a handler refuses a key
+// that its own record ties to a different request; and after a 400, which is
+// cheap to compute again and holds no result worth replaying. Stored, a
+// refusal would keep the key under the refused request's fingerprint and
+// turn the key's own request away. Only the current owner may do either.
 func (s *Store) finish(ctx context.Context, key, owner string, resp *response) error {
 	var (
 		tagRows int64
 		err     error
 	)
-	if resp.status >= http.StatusInternalServerError {
+	if resp.status >= http.StatusInternalServerError || resp.status == http.StatusUnprocessableEntity || resp.status == http.StatusBadRequest {
 		tag, e := s.pool.Exec(ctx, `DELETE FROM idempotency_keys WHERE key = $1 AND owner = $2 AND NOT completed`, key, owner)
 		tagRows, err = tag.RowsAffected(), e
 	} else {

@@ -15,7 +15,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/sony/gobreaker/v2"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
+	"github.com/thiagogenez/labflow/libs/go/httpclient"
 )
 
 const (
@@ -80,19 +81,10 @@ func newShippingQuotes(base *url.URL, timeout, openFor time.Duration, log *slog.
 	for _, outcome := range []string{quoteQuoted, quoteFailed, quoteRejected, quoteSkipped} {
 		shippingQuotes.WithLabelValues(outcome)
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxResponseHeaderBytes = 16 << 10
-	// Checkouts call concurrently, and the default of 2 churns connections.
-	transport.MaxIdleConnsPerHost = 32
 	return &ShippingQuotes{
-		base: base,
-		client: &http.Client{
-			Timeout:   timeout,
-			Transport: otelhttp.NewTransport(transport),
-			// A redirect stays the 3xx it is: a failure.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		log: log,
+		base:   base,
+		client: httpclient.New(timeout),
+		log:    log,
 		breaker: gobreaker.NewCircuitBreaker[int64](gobreaker.Settings{
 			Name:         "shipping-api",
 			Timeout:      openFor,

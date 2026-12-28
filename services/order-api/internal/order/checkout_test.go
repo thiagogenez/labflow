@@ -589,7 +589,7 @@ func TestKeyReusedForAnotherRequestIsRejected(t *testing.T) {
 		checkoutBody(nil) + "\n",
 	} {
 		a := newAPI(t)
-		a.do(t, http.MethodPost, "/v1/orders", "k1", "", checkoutBody(nil))
+		_, first := a.do(t, http.MethodPost, "/v1/orders", "k1", "", checkoutBody(nil))
 		if w, _ := a.do(t, http.MethodPost, "/v1/orders", "k1", "", other); w.Code != http.StatusUnprocessableEntity {
 			t.Fatalf("same key, other body, record kept: %d, want 422", w.Code)
 		}
@@ -597,6 +597,27 @@ func TestKeyReusedForAnotherRequestIsRejected(t *testing.T) {
 		if w, _ := a.do(t, http.MethodPost, "/v1/orders", "k1", "", other); w.Code != http.StatusUnprocessableEntity {
 			t.Fatalf("same key, other body, record gone: %d, want 422", w.Code)
 		}
+		// The refusal does not take the key over (labflow-platform#28).
+		if w, retry := a.do(t, http.MethodPost, "/v1/orders", "k1", "", checkoutBody(nil)); w.Code != http.StatusCreated || retry["order_id"] != first["order_id"] {
+			t.Fatalf("the key's own request after the refusal: %d %v, want order %v", w.Code, retry["order_id"], first["order_id"])
+		}
+	}
+}
+
+// A checkout ends by its request's deadline, whatever its own limit. The
+// middleware keeps the last 5 seconds before the deadline for storing the
+// outcome, so a request with one second left does no work
+// (labflow-platform#28).
+func TestCheckoutEndsByTheRequestsDeadline(t *testing.T) {
+	a := newAPI(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	r := httptest.NewRequest(http.MethodPost, "/v1/orders", strings.NewReader(checkoutBody(nil))).WithContext(ctx)
+	r.Header.Set(idempotency.Header, idempotency.Quote("k1"))
+	w := httptest.NewRecorder()
+	a.h.ServeHTTP(w, r)
+	if orders := a.count(t, `SELECT count(*) FROM orders`); w.Code != http.StatusInternalServerError || orders != 0 || len(a.pay.calls()) != 0 {
+		t.Fatalf("status %d with %d orders and %d charge requests, want 500 and none", w.Code, orders, len(a.pay.calls()))
 	}
 }
 
