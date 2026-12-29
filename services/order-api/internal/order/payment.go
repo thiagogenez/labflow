@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -154,18 +155,20 @@ func (p *Payments) exchange(ctx context.Context, method, target string, body []b
 // and anything that is not this order's payment is a mismatch.
 func parsePayment(o Order, raw []byte) paymentResult {
 	var p struct {
-		OrderID     string `json:"order_id"`
-		Status      string `json:"status"`
-		Amount      int64  `json:"amount"`
-		Currency    string `json:"currency"`
-		DeclineCode string `json:"decline_code"`
+		OrderID string `json:"order_id"`
+		Status  string `json:"status"`
+		// Kept as written, to tell a member that is absent from one that is
+		// zero, empty or null.
+		Amount      json.RawMessage `json:"amount"`
+		Currency    json.RawMessage `json:"currency"`
+		DeclineCode string          `json:"decline_code"`
 	}
 	if json.Unmarshal(raw, &p) != nil || p.OrderID != o.ID {
 		return paymentResult{Outcome: outcomeMismatch}
 	}
 	// A charge is the order's only with its amount and currency. A payment
-	// cancelled before any charge was requested names neither.
-	priced := p.Amount == o.Priced.Totals.Gross && p.Currency == currency
+	// cancelled before any charge was requested has neither member.
+	priced := string(p.Amount) == strconv.FormatInt(o.Priced.Totals.Gross, 10) && string(p.Currency) == `"`+currency+`"`
 	switch p.Status {
 	case "succeeded":
 		if priced {
@@ -176,7 +179,7 @@ func parsePayment(o Order, raw []byte) paymentResult {
 			return paymentResult{Outcome: outcomeDeclined, DeclineCode: p.DeclineCode}
 		}
 	case "cancelled":
-		if priced || (p.Amount == 0 && p.Currency == "") {
+		if priced || (p.Amount == nil && p.Currency == nil) {
 			return paymentResult{Outcome: outcomeCancelled}
 		}
 	case "pending":

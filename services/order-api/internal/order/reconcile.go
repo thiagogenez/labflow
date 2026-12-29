@@ -83,32 +83,32 @@ func (s *Service) Reconcile(ctx context.Context) int {
 }
 
 // reconcileNext claims the order most overdue and reconciles it, and reports
-// whether there was one. All of it, the claim and the loading of the order
-// included, ends with the claim's lease or after reconcileTimeout, whichever
-// comes first: when the lease ends another replica may claim the order, and
-// before the give-up time the lease never passes it, so no call made for a
-// read is still being sent after it. The work goes on when ctx ends, so a
-// shutdown cuts no call short.
+// whether there was one. The claim is given up when ctx ends, so a worker
+// still waiting for a database connection at shutdown takes no new order.
+// Once an order is claimed its work goes on when ctx ends, so a shutdown
+// cuts no call short, and all of it, the loading of the order included, ends
+// with the claim's lease or reconcileTimeout after the claim began,
+// whichever comes first: when the lease ends another replica may claim the
+// order, and before the give-up time the lease never passes it, so no call
+// made for a read is still being sent after it.
 func (s *Service) reconcileNext(ctx context.Context) bool {
 	started := time.Now()
-	work, cancel := context.WithDeadline(context.WithoutCancel(ctx), started.Add(reconcileTimeout))
-	defer cancel()
-	o, lease, claimed, err := s.store.ClaimDue(work, s.now(), s.giveUpAfter)
+	claiming, cancel := context.WithDeadline(ctx, started.Add(reconcileTimeout))
+	id, lease, claimed, err := s.store.ClaimDue(claiming, s.now(), s.giveUpAfter)
+	cancel()
 	if !claimed {
 		if err != nil && ctx.Err() == nil {
 			s.log.WarnContext(ctx, "claim of a pending order failed", "error", err)
 		}
 		return false
 	}
-	if lease < reconcileTimeout {
-		var release context.CancelFunc
-		work, release = context.WithDeadline(work, started.Add(lease))
-		defer release()
-	}
+	work, cancel := context.WithDeadline(context.WithoutCancel(ctx), started.Add(min(lease, reconcileTimeout)))
+	defer cancel()
+	o, err := s.store.Get(work, id)
 	if err != nil {
 		// Claimed, and its next reconciliation scheduled, but not loaded.
 		reconciliations.WithLabelValues(outcomeUnknown).Inc()
-		s.log.WarnContext(ctx, "order not reconciled; it stays pending", "order_id", o.ID, "error", err)
+		s.log.WarnContext(ctx, "order not reconciled; it stays pending", "order_id", id, "error", err)
 		return true
 	}
 	s.reconcile(work, o)

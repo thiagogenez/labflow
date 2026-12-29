@@ -189,16 +189,15 @@ func (s *Store) load(ctx context.Context, query, arg string, extra ...any) (Orde
 	return o, err
 }
 
-// ClaimDue takes the pending order most overdue for a reconciliation.
-// Claiming it schedules its next one, which is also the lease that keeps
-// other replicas away, and ClaimDue returns how long that is. Before the
-// order's give-up time, giveUpAfter after its creation, the lease is twice
-// as long after each claim, from 30 seconds up to reconcileMaxWait, and ends
-// at the give-up time at the latest, so the cancellation is asked on time.
-// From the give-up time on it is reconcileMaxWait. claimed is true once the
-// claim is committed, also when the order could then not be loaded.
-func (s *Store) ClaimDue(ctx context.Context, now time.Time, giveUpAfter time.Duration) (o Order, lease time.Duration, claimed bool, err error) {
-	var id string
+// ClaimDue takes the pending order most overdue for a reconciliation and
+// returns its ID. Claiming it schedules its next reconciliation, which is
+// also the lease that keeps other replicas away, and ClaimDue returns how
+// long that is. Before the order's give-up time, giveUpAfter after its
+// creation, the lease is twice as long after each claim, from 30 seconds up
+// to reconcileMaxWait, and ends at the give-up time at the latest, so the
+// cancellation is asked on time. From the give-up time on it is
+// reconcileMaxWait.
+func (s *Store) ClaimDue(ctx context.Context, now time.Time, giveUpAfter time.Duration) (orderID string, lease time.Duration, claimed bool, err error) {
 	var seconds float64
 	// The exponent is bounded against overflow only, so the count can grow
 	// without end; reconcileMaxWait is the cap.
@@ -213,18 +212,14 @@ func (s *Store) ClaimDue(ctx context.Context, now time.Time, giveUpAfter time.Du
 			SELECT id FROM orders WHERE status = 'pending_payment' AND reconcile_at <= $1
 			ORDER BY reconcile_at LIMIT 1 FOR UPDATE SKIP LOCKED)
 		RETURNING id::text, extract(epoch FROM reconcile_at - $1::timestamptz)::float8`,
-		now, reconcileFirstWait.Seconds(), reconcileMaxWait.Seconds(), giveUpAfter.Seconds()).Scan(&id, &seconds)
+		now, reconcileFirstWait.Seconds(), reconcileMaxWait.Seconds(), giveUpAfter.Seconds()).Scan(&orderID, &seconds)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Order{}, 0, false, nil
+		return "", 0, false, nil
 	}
 	if err != nil {
-		return Order{}, 0, false, err
+		return "", 0, false, err
 	}
-	lease = time.Duration(seconds * float64(time.Second))
-	if o, err = s.Get(ctx, id); err != nil {
-		return Order{ID: id}, lease, true, err
-	}
-	return o, lease, true, nil
+	return orderID, time.Duration(seconds * float64(time.Second)), true, nil
 }
 
 // MarkPaid records a pending order as paid and writes its order.placed event to

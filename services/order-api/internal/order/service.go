@@ -147,7 +147,11 @@ func (s *Service) create(ctx context.Context, key string, fingerprint []byte, re
 // pay charges a pending order and records the outcome. It returns the order
 // as stored, unchanged when the outcome is unknown.
 func (s *Service) pay(ctx context.Context, o Order) (Order, error) {
-	res, err := s.payments.Pay(ctx, o)
+	// The charge request is given up at the order's give-up time, so none is
+	// still being sent after it; recording an answer already received is not.
+	charging, cancel := context.WithTimeout(ctx, o.CreatedAt.Add(s.giveUpAfter).Sub(s.now()))
+	res, err := s.payments.Pay(charging, o)
+	cancel()
 	switch {
 	case errors.Is(err, errUnknownOutcome):
 		checkouts.WithLabelValues(outcomeUnknown).Inc()

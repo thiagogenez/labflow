@@ -55,6 +55,9 @@ type fakePayments struct {
 	cancels  []string
 	cancel   func(orderID string) (int, string)
 	stalled  chan time.Duration
+	// heldCharges, when set, holds every charge request until its caller
+	// gives up, and reports how long the caller waited.
+	heldCharges chan time.Duration
 }
 
 func (f *fakePayments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -99,8 +102,15 @@ func (f *fakePayments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Key = r.Header.Get(idempotency.Header)
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
-	respond := f.respond
+	respond, heldCharges := f.respond, f.heldCharges
 	f.mu.Unlock()
+	if heldCharges != nil {
+		// Hold the charge until order-api gives the call up, and say how long that took.
+		started := time.Now()
+		<-r.Context().Done()
+		heldCharges <- time.Since(started)
+		return
+	}
 	status, body := respond(req)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

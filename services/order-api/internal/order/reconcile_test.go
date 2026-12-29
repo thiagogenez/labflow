@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -210,6 +211,17 @@ func TestReconcilerLeavesAnUnsettledOrderPending(t *testing.T) {
 		},
 		"a cancelled payment with a currency and no amount": func(id string) (int, string) {
 			return http.StatusOK, `{"order_id":"` + id + `","status":"cancelled","currency":"USD"}`
+		},
+		// Only absent members mean "cancelled before any charge": a zero, an
+		// empty text or a null is an amount or a currency that is not the order's.
+		"a cancelled payment with an amount of zero": func(id string) (int, string) {
+			return http.StatusOK, `{"order_id":"` + id + `","status":"cancelled","amount":0}`
+		},
+		"a cancelled payment with an empty currency": func(id string) (int, string) {
+			return http.StatusOK, `{"order_id":"` + id + `","status":"cancelled","currency":""}`
+		},
+		"a cancelled payment with a null amount and currency": func(id string) (int, string) {
+			return http.StatusOK, `{"order_id":"` + id + `","status":"cancelled","amount":null,"currency":null}`
 		},
 	} {
 		t.Run("REC-09 leaves the order pending after "+name, func(t *testing.T) {
@@ -744,12 +756,18 @@ func TestReconcilerGivesUp(t *testing.T) {
 		a.at(t, id, 15*time.Minute-300*time.Millisecond) // the lease is the 300 ms left
 		done := make(chan int, 1)
 		go func() { done <- a.svc.Reconcile(context.Background()) }()
-		time.Sleep(time.Second) // well past the lease
+		// The worker gives the order up when its lease ends, with the table
+		// still locked: by then another replica may claim the order.
+		select {
+		case n := <-done:
+			if n != 1 {
+				t.Fatalf("%d orders claimed, want 1", n)
+			}
+		case <-time.After(1200 * time.Millisecond): // the database's own lock timeout is 2 seconds
+			t.Fatal("the worker still waits for the order's lines long after its lease of 300 ms")
+		}
 		if err := held.Rollback(t.Context()); err != nil {
 			t.Fatal(err)
-		}
-		if n := <-done; n != 1 {
-			t.Fatalf("%d orders claimed, want 1", n)
 		}
 		if reads := a.pay.readCalls(); len(reads) != 0 || reconciled("unknown")-unknown != 1 {
 			t.Errorf("after the lease ended: %d reads reached payment-api, unknown counted %v times; want none and 1", len(reads), reconciled("unknown")-unknown)
@@ -868,8 +886,15 @@ func TestReconcilerSettlesEachOrderOnce(t *testing.T) {
 			var wg sync.WaitGroup
 			wg.Go(func() { a.svc.Reconcile(context.Background()) })
 			wg.Go(func() { a.do(t, http.MethodPost, "/v1/orders", key, "", checkoutBody(nil)) })
-			<-arrived
-			<-arrived // both have loaded the order as pending
+			for range 2 { // both have loaded the order as pending
+				select {
+				case <-arrived:
+				case <-time.After(10 * time.Second):
+					close(letRead)
+					close(letCharge)
+					t.Fatal("the reconciler and the checkout retry did not both reach payment-api")
+				}
+			}
 			first, second := letCharge, letRead
 			if tt.reconcilerFirst {
 				first, second = letRead, letCharge
@@ -921,6 +946,42 @@ func TestReconcilerSettlesEachOrderOnce(t *testing.T) {
 			if total, own := a.count(t, `SELECT count(*) FROM outbox WHERE aggregateid = $1`, id), len(a.events(t, id, want)); total != 1 || own != 1 {
 				t.Errorf("order %s has %d events, %d of them %s; want that one only", id, total, own, want)
 			}
+		}
+	})
+
+	t.Run("REC-23 a worker waiting for a database connection when shutdown begins claims nothing", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.reading(payment("succeeded", orderTotal))
+		a.at(t, id, 15*time.Second)
+		// Every connection is taken, so the workers wait for one.
+		var taken []*pgxpool.Conn
+		for range a.pool.Config().MaxConns {
+			conn, err := a.pool.Acquire(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			taken = append(taken, conn)
+		}
+		ctx, shutDown := context.WithCancel(t.Context())
+		done := make(chan int, 1)
+		go func() { done <- a.svc.Reconcile(ctx) }()
+		time.Sleep(100 * time.Millisecond) // the workers are waiting
+		shutDown()
+		time.Sleep(100 * time.Millisecond)
+		for _, conn := range taken {
+			conn.Release()
+		}
+		select {
+		case n := <-done:
+			if n != 0 {
+				t.Errorf("%d orders claimed after shutdown began, want none", n)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the reconciler did not return")
+		}
+		if reads, got := a.pay.readCalls(), a.status(t, id); len(reads) != 0 || got != StatusPendingPayment {
+			t.Errorf("after shutdown began: %d reads, the order is %s; want none and pending_payment", len(reads), got)
 		}
 	})
 
@@ -1004,6 +1065,32 @@ func TestCheckoutRetryOfAnOrderPastItsGiveUpTime(t *testing.T) {
 			if code != http.StatusAccepted || out["status"] != StatusPendingPayment || len(a.pay.calls()) != 3 {
 				t.Fatalf("at %v the retry answered %d %v after %d charge requests in all; want 202 pending and no new charge", age, code, out["status"], len(a.pay.calls()))
 			}
+		}
+	})
+
+	t.Run("REC-25 a checkout retry's charge is given up when the give-up time comes", func(t *testing.T) {
+		a := newAPI(t)
+		key, id := leftPending(t, a)
+		waited := make(chan time.Duration, 1)
+		a.pay.mu.Lock()
+		a.pay.heldCharges = waited // payment-api holds the charge request
+		a.pay.mu.Unlock()
+		a.at(t, id, 15*time.Minute-300*time.Millisecond)
+		started := time.Now()
+		code, out := retry(t, a, key)
+		if took := time.Since(started); took > 3*time.Second {
+			t.Fatalf("the retry took %v, want its charge given up at the give-up time, 300 ms away", took)
+		}
+		select {
+		case held := <-waited:
+			if held > 2*time.Second {
+				t.Errorf("order-api waited %v for the charge, want about 300 ms", held)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the charge was never given up")
+		}
+		if code != http.StatusAccepted || out["status"] != StatusPendingPayment || a.status(t, id) != StatusPendingPayment {
+			t.Errorf("the retry answered %d %v and the order is %s; want 202 pending", code, out["status"], a.status(t, id))
 		}
 	})
 
