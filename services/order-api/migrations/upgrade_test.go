@@ -177,6 +177,7 @@ func TestIndexMigrationReplacesAnInvalidIndex(t *testing.T) {
 const (
 	createOrders    = "00001_create_orders.sql"
 	reconcileOrders = "00002_reconcile_pending_orders.sql"
+	indexOrders     = "00003_index_orders_due_for_reconciliation.sql"
 )
 
 // upTo is the service's schema with only the named migration files, under
@@ -346,4 +347,40 @@ func TestReconcileIndexIsRebuiltWhenLeftInvalid(t *testing.T) {
 	if ok, definition := orderIndex(ctx, t, pool); !ok || !strings.Contains(definition, dueIndex) {
 		t.Errorf("index valid %t, %s; want a valid index of the orders due", ok, definition)
 	}
+}
+
+// The columns that hold a late charge's refund arrive empty: orders stored
+// before the upgrade have no refund, and neither has an order the earlier
+// release, which names none of the two, stores after it.
+func TestUpgradeAddsTheRefundColumnsEmpty(t *testing.T) {
+	t.Run("LCO-09 the refund's columns apply on the previous schema with orders in it, and every order is without a refund", func(t *testing.T) {
+		ctx := t.Context()
+		log := slog.New(slog.DiscardHandler)
+		dsn := pgtest.NewDSN(t)
+		if err := postgres.Migrate(ctx, dsn, log, idempotency.Migration, upTo(t, createOrders, reconcileOrders, indexOrders)); err != nil {
+			t.Fatal(err)
+		}
+		pool, err := postgres.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		if _, err := insertPendingOrder(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+		if err := postgres.Migrate(ctx, dsn, log, migrations.All...); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := insertPendingOrder(ctx, pool); err != nil {
+			t.Fatalf("the earlier release's insert fails on the new schema: %v", err)
+		}
+		var orders, without int
+		if err := pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE late_charge_refund_amount IS NULL AND late_charge_refunded_at IS NULL)
+			FROM orders`).Scan(&orders, &without); err != nil {
+			t.Fatal(err)
+		}
+		if orders != 2 || without != 2 {
+			t.Errorf("%d of %d orders are without a refund, want 2 of 2", without, orders)
+		}
+	})
 }

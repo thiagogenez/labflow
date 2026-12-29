@@ -122,11 +122,19 @@ func serve(ctx context.Context) error {
 	// closes.
 	reconcilerCtx, stopReconciler := context.WithCancel(ctx)
 	relays.Go(func() { svc.RunReconciler(reconcilerCtx, 5*time.Second) })
+	// order-api consumes payment-api's events from the queue named after it
+	// (D62), on a connection of its own; like the relay, the consumer never
+	// gates checkout.
+	consumerCtx, stopConsumer := context.WithCancel(ctx)
+	relays.Go(func() {
+		rabbitmq.NewConsumer(brokerURL, service+" consumer", service, svc.HandleEvent, log).Run(consumerCtx)
+	})
 	// Also when the server fails to start; the batch in flight finishes
 	// before the pool closes.
 	defer relays.Wait()
 	defer stopRelay()
 	defer stopReconciler()
+	defer stopConsumer()
 
 	mux := http.NewServeMux()
 	order.Register(mux, svc, tokens, idem, log)

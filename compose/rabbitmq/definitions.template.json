@@ -8,7 +8,7 @@
   "vhosts": [{ "name": "labflow" }],
   "permissions": [
     { "user": "admin", "vhost": "labflow", "configure": ".*", "write": ".*", "read": ".*" },
-    { "user": "order-api", "vhost": "labflow", "configure": "^$", "write": "^labflow\\.events$", "read": "^$" },
+    { "user": "order-api", "vhost": "labflow", "configure": "^$", "write": "^labflow\\.events$", "read": "^order-api$" },
     { "user": "payment-api", "vhost": "labflow", "configure": "^$", "write": "^labflow\\.events$", "read": "^$" },
     { "user": "email-worker", "vhost": "labflow", "configure": "^$", "write": "^$", "read": "^email-worker$" }
   ],

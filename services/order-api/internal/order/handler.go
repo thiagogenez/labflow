@@ -53,11 +53,25 @@ type view struct {
 	Priced
 	DeclineCode string `json:"decline_code,omitempty"`
 	CreatedAt   string `json:"created_at"`
+	// LateChargeRefund is present only when the order's cancelled payment
+	// was charged after all and refunded (D51).
+	LateChargeRefund *refundView `json:"late_charge_refund,omitempty"`
+}
+
+// refundView is a late charge's refund as the API shows it.
+type refundView struct {
+	Amount     int64  `json:"amount"`
+	Currency   string `json:"currency"`
+	RefundedAt string `json:"refunded_at"`
 }
 
 func toView(o Order) view {
-	return view{OrderID: o.ID, Status: o.Status, Customer: o.Customer, ShippingAddress: o.Address, Priced: o.Priced,
+	v := view{OrderID: o.ID, Status: o.Status, Customer: o.Customer, ShippingAddress: o.Address, Priced: o.Priced,
 		DeclineCode: o.DeclineCode, CreatedAt: o.CreatedAt.UTC().Format(time.RFC3339)}
+	if r := o.LateChargeRefund; r != nil {
+		v.LateChargeRefund = &refundView{Amount: r.Amount, Currency: currency, RefundedAt: r.RefundedAt.UTC().Format(time.RFC3339)}
+	}
+	return v
 }
 
 // create answers 201 when paid, 202 while the payment is pending, and 402
