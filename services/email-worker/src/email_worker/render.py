@@ -35,6 +35,8 @@ _templates.filters["euros"] = euros
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # An order line's quantity, as the event contract bounds it (D60).
 _QUANTITY = range(1, 100)
+# A refunded amount, as its event contract bounds it.
+_REFUND = range(1, 2**53)
 
 
 def text(value: Any) -> str:
@@ -118,7 +120,7 @@ def late_charge_refunded(
     order_confirmation does when the data lacks what the email needs."""
     context = {
         "first_name": text(data["customer"]["first_name"]),
-        "amount": _whole(data["amount"]),
+        "amount": _whole(data["amount"], _REFUND),
         "link": link,
     }
     return _message(event_id, now, data, "late_charge_refunded", context)

@@ -9,6 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -478,7 +479,9 @@ FAILED = (
 REFUNDED = FAILED.with_name("labflow.order.late_charge_refunded.v1.json")
 
 
-def example_event(example: Path, age: timedelta, data: dict) -> tuple:
+def example_event(
+    example: Path, age=timedelta(seconds=1), **data
+) -> tuple[str, str, datetime, bytes]:
     """An example event of a given age with fresh IDs and changes to its
     data: its ID, its order's, its time and the body."""
     envelope = json.loads(example.read_bytes())
@@ -489,14 +492,26 @@ def example_event(example: Path, age: timedelta, data: dict) -> tuple:
     return event_id, order_id, at, json.dumps(envelope).encode()
 
 
-def failure_event(age=timedelta(seconds=1), **data) -> tuple[str, str, datetime, bytes]:
-    """An order.payment_failed event, as example_event builds it."""
-    return example_event(FAILED, age, data)
+failure_event = partial(example_event, FAILED)
+refund_event = partial(example_event, REFUNDED)
 
 
-def refund_event(age=timedelta(seconds=1), **data) -> tuple[str, str, datetime, bytes]:
-    """An order.late_charge_refunded event, as example_event builds it."""
-    return example_event(REFUNDED, age, data)
+def contacts(conninfo: str) -> list[tuple]:
+    """Every stored contact's order ID, email and first name."""
+    with psycopg.connect(conninfo) as conn:
+        return conn.execute(
+            "SELECT order_id::text, email, first_name FROM contacts"
+        ).fetchall()
+
+
+def store_contact(conninfo: str, order_id: str, undeliverable: bool) -> None:
+    """Stores Ada as the order's contact, refused for good or not."""
+    with psycopg.connect(conninfo) as conn:
+        conn.execute(
+            "INSERT INTO contacts (order_id, email, first_name, delete_after, undeliverable_at)"
+            " VALUES (%s, 'ada@example.com', 'Ada', now() + interval '60 days', %s)",
+            (order_id, datetime.now(UTC) if undeliverable else None),
+        )
 
 
 def test_payment_failed_email_goes_to_the_customer(w):
@@ -545,12 +560,7 @@ def test_payment_failed_skips_an_undeliverable_contact(w):
     """MAIL-08: no email to a contact the mail server refused for good."""
     undeliverable = count(EMAILS_TOTAL, outcome="undeliverable")
     _, order_id, _, body = failure_event()
-    with psycopg.connect(w.conninfo) as conn:
-        conn.execute(
-            "INSERT INTO contacts (order_id, email, first_name, delete_after, undeliverable_at)"
-            " VALUES (%s, 'ada@example.com', 'Ada', now() + interval '60 days', now())",
-            (order_id,),
-        )
+    store_contact(w.conninfo, order_id, undeliverable=True)
     w.handler()(Delivery(body))
     assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
     assert count(EMAILS_TOTAL, outcome="undeliverable") == undeliverable + 1
@@ -571,6 +581,8 @@ def test_late_charge_refunded_email_goes_to_the_customer(w):
     event_id, order_id, _, body = refund_event(
         customer={"email": "grace@example.com", "first_name": "Grace"}, amount=4250
     )
+    # Another contact stored for the order is not who the email goes to.
+    store_contact(w.conninfo, order_id, undeliverable=False)
     w.handler()(Delivery(body))
     [received] = w.inbox.messages()
     assert [to["Address"] for to in received["To"]] == ["grace@example.com"]
@@ -596,12 +608,7 @@ def test_late_charge_refunded_skips_an_undeliverable_contact(w):
     """LCE-07: no email to a contact the mail server refused for good."""
     undeliverable = count(EMAILS_TOTAL, outcome="undeliverable")
     _, order_id, _, body = refund_event()
-    with psycopg.connect(w.conninfo) as conn:
-        conn.execute(
-            "INSERT INTO contacts (order_id, email, first_name, delete_after, undeliverable_at)"
-            " VALUES (%s, 'ada@example.com', 'Ada', now() + interval '60 days', now())",
-            (order_id,),
-        )
+    store_contact(w.conninfo, order_id, undeliverable=True)
     w.handler()(Delivery(body))
     assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
     assert count(EMAILS_TOTAL, outcome="undeliverable") == undeliverable + 1
@@ -614,14 +621,24 @@ def test_late_charge_refunded_older_than_7_days_is_skipped(w):
     w.handler()(Delivery(refund_event(age=timedelta(days=7, minutes=1))[3]))
     assert count(EMAILS_TOTAL, outcome="expired") == expired + 1
     assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
+    assert not contacts(w.conninfo)
 
 
 @pytest.mark.parametrize(
     "envelope, data",
     [
         ({"id": "not-a-uuid"}, {}),
+        # What Python's UUID parser accepts beyond the canonical spelling.
+        ({"id": "0xa2885e9c1f7d3ab4c26f0e1d2c3b4c"}, {}),
+        ({"id": "01_a2885e9c1f7d3ab4c26f0e1d2c3b4"}, {}),
+        ({"id": "urn:uuid:01a2885e-9c1f-7d3a-b4c2-6f0e1d2c3b4c"}, {}),
+        ({"id": "01A2885E-9C1F-7D3A-B4C2-6F0E1D2C3B4C"}, {}),
         ({}, {"order_id": 12345}),
         ({}, {"order_id": "not-a-uuid"}),
+        ({}, {"order_id": "0xa2885e9c1f7d3ab4c26f0e1d2c3b4c"}),
+        ({}, {"order_id": "urn:uuid:01a2885e-9c1f-7d3a-b4c2-6f0e1d2c3b4c"}),
+        ({}, {"order_id": "{01a2885e-9c1f-7d3a-b4c2-6f0e1d2c3b4c}"}),
+        ({}, {"order_id": "01a2885e9c1f7d3ab4c26f0e1d2c3b4c"}),
         ({}, {"customer": {"first_name": "Ada"}}),
         ({}, {"customer": {"email": "ada@", "first_name": "Ada"}}),
         (
@@ -649,17 +666,33 @@ def test_late_charge_refunded_older_than_7_days_is_skipped(w):
         ({}, {"amount": 181.4}),
         ({}, {"amount": True}),
         ({}, {"amount": -1}),
+        ({}, {"amount": 0}),
+        ({}, {"amount": 2**53}),
     ],
 )
 def test_late_charge_refunded_without_what_its_email_needs_is_rejected(
     w, envelope, data
 ):
-    """LCE-10: an ID that is no UUID, a contact the email cannot be sent to,
-    or an amount that is no whole number goes to the dead-letter queue at
-    once, before the database and the mail server."""
+    """LCE-10: an ID that is no UUID in its canonical spelling, a contact
+    the email cannot be sent to, or an amount the contract does not allow
+    goes to the dead-letter queue at once, before the database and the mail
+    server."""
     body = json.loads(refund_event(**data)[3]) | envelope
     with pytest.raises(Reject):
-        w.handler()(Delivery(json.dumps(body).encode()))
-    assert w.mail.calls == 0 and not w.sends()
-    with psycopg.connect(w.conninfo) as conn:
-        assert conn.execute("SELECT count(*) FROM contacts").fetchone() == (0,)
+        # A store with no methods: asking anything of it fails the test.
+        w.handler(store=object())(Delivery(json.dumps(body).encode()))
+    assert w.mail.calls == 0 and not w.sends() and not contacts(w.conninfo)
+
+
+def test_late_charge_refunded_stores_no_contact(w):
+    """LCE-11: a refund is neither the order's payment nor its failure, so
+    its event neither stores a contact nor changes the one stored."""
+    _, _, _, body = refund_event()
+    w.handler()(Delivery(body))
+    assert w.mail.calls == 1 and not contacts(w.conninfo)
+    _, order_id, _, body = refund_event(
+        customer={"email": "grace@example.com", "first_name": "Grace"}
+    )
+    store_contact(w.conninfo, order_id, undeliverable=False)
+    w.handler()(Delivery(body))
+    assert contacts(w.conninfo) == [(order_id, "ada@example.com", "Ada")]

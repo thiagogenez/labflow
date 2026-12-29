@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.errors import MessageError
 from email.message import EmailMessage
+from typing import Any
 
 from labflow import events
 from labflow.errors import capture, error_fields
@@ -30,6 +31,9 @@ _EMAILS = {
     PAYMENT_FAILED: render.payment_failed,
     LATE_CHARGE_REFUNDED: render.late_charge_refunded,
 }
+# The events that settle an order, by its payment or its failure: only they
+# store the order's contact, for 60 days after it (D64).
+_SETTLES = {ORDER_PLACED, PAYMENT_FAILED}
 # Processing ends 7 days after the event's time (D64).
 MAX_AGE = timedelta(days=7)
 
@@ -118,8 +122,9 @@ class Handler:
         # that could outlast its grace period: every database call and the
         # send, giving back a claim it took. Once sent, the email is recorded.
         self._unless_stopping(delivery)
-        self.store.save_contact(order_id, email, first_name, event.time)
-        self._unless_stopping(delivery)
+        if event.type in _SETTLES:
+            self.store.save_contact(order_id, email, first_name, event.time)
+            self._unless_stopping(delivery)
         if self.store.undeliverable(order_id):
             EMAILS.labels("undeliverable").inc()
             self.log.info("skipped an email to a refused contact", extra=fields)
@@ -199,8 +204,8 @@ class Handler:
         when the event lacks what the email needs."""
         try:
             data = event.data
-            uuid.UUID(event.id)
-            order_id = str(uuid.UUID(render.text(data["order_id"])))
+            _canonical(event.id)
+            order_id = _canonical(data["order_id"])
             email = render.text(data["customer"]["email"])
             first_name = render.text(data["customer"]["first_name"])
             link = self.links.order(order_id)
@@ -243,6 +248,15 @@ class Handler:
                     extra=fields,
                 )
         return True
+
+
+def _canonical(value: Any) -> str:
+    """A UUID in its canonical spelling, lowercase and hyphenated, or
+    ValueError. uuid.UUID alone also reads a URN, braces and bare
+    hexadecimal, so another spelling would name another order's link."""
+    if str(uuid.UUID(render.text(value))) != value:
+        raise ValueError("not a canonical UUID")
+    return value
 
 
 _SWEEP_EVERY = 3600.0
