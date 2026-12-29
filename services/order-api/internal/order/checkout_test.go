@@ -52,9 +52,26 @@ type fakePayments struct {
 	respond  func(payRequest) (int, string)
 	reads    []string
 	read     func(orderID string) (int, string)
+	cancels  []string
+	cancel   func(orderID string) (int, string)
 }
 
 func (f *fakePayments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v1/payments/"), "/cancel"); ok && r.Method == http.MethodPost {
+		f.mu.Lock()
+		f.cancels = append(f.cancels, id)
+		cancel := f.cancel
+		f.mu.Unlock()
+		// By default as payment-api cancels an order it has no payment for.
+		status, body := http.StatusOK, `{"order_id":"`+id+`","status":"cancelled"}`
+		if cancel != nil {
+			status, body = cancel(id)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+		return
+	}
 	if id, ok := strings.CutPrefix(r.URL.Path, "/v1/payments/"); ok && r.Method == http.MethodGet {
 		f.mu.Lock()
 		f.reads = append(f.reads, id)
@@ -93,6 +110,20 @@ func (f *fakePayments) reading(read func(orderID string) (int, string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.read = read
+}
+
+// cancelling sets how the stand-in answers POST /v1/payments/{order_id}/cancel.
+func (f *fakePayments) cancelling(cancel func(orderID string) (int, string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancel = cancel
+}
+
+// cancelCalls returns the order IDs whose cancellation was asked, in order.
+func (f *fakePayments) cancelCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cancels...)
 }
 
 // readCalls returns the order IDs whose payment was read, in order.
@@ -251,7 +282,7 @@ func newAPI(t *testing.T) *testAPI {
 	tokens, _ := NewTokens(key)
 	log := slog.New(slog.DiscardHandler)
 	mux := http.NewServeMux()
-	svc := NewService(store, NewPayments(base), NewShippingQuotes(shipBase, time.Second, log), testRates(t), log)
+	svc := NewService(store, NewPayments(base), NewShippingQuotes(shipBase, time.Second, log), testRates(t), 15*time.Minute, log)
 	clk := &clock{t: time.Now()}
 	svc.now = clk.now
 	Register(mux, svc, tokens, idempotency.NewStore(pool, log), log)

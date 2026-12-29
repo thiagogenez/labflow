@@ -592,3 +592,171 @@ func TestReconcilerSendsTheChargeAgain(t *testing.T) {
 		})
 	}
 }
+
+// pendingCancellation answers a cancellation the provider has not confirmed.
+func pendingCancellation(orderID string) (int, string) {
+	return http.StatusAccepted, `{"order_id":"` + orderID + `","status":"pending","amount":13240,"currency":"EUR"}`
+}
+
+// dueAt returns when the order is next due, as an age since its creation.
+func (a *testAPI) dueAt(t *testing.T, orderID string) time.Duration {
+	t.Helper()
+	var seconds float64
+	if err := a.pool.QueryRow(context.Background(), `SELECT extract(epoch FROM reconcile_at - created_at)::float8 FROM orders WHERE id = $1`, orderID).Scan(&seconds); err != nil {
+		t.Fatal(err)
+	}
+	return time.Duration(seconds * float64(time.Second)).Round(time.Millisecond)
+}
+
+func TestReconcilerGivesUp(t *testing.T) {
+	for _, giveUp := range []time.Duration{15 * time.Minute, 2 * time.Minute} {
+		t.Run(fmt.Sprintf("REC-11 at the give-up time of %v the cancellation is asked in place of the read", giveUp), func(t *testing.T) {
+			a := newAPI(t)
+			a.svc.giveUpAfter = giveUp
+			id := pendingOrder(t, a)
+			a.pay.reading(payment("pending", orderTotal))
+			// Every read before the give-up time; the last of them leaves the
+			// order due exactly at it.
+			for a.dueAt(t, id) < giveUp {
+				a.at(t, id, a.dueAt(t, id))
+				if n := a.svc.Reconcile(t.Context()); n != 1 || len(a.pay.cancelCalls()) != 0 {
+					t.Fatalf("before the give-up time: %d orders reconciled, %d cancellations asked; want 1 and none", n, len(a.pay.cancelCalls()))
+				}
+			}
+			if due := a.dueAt(t, id); due != giveUp {
+				t.Fatalf("after the last read the order is due at %v, want %v", due, giveUp)
+			}
+			reads := len(a.pay.readCalls())
+			a.pay.cancelling(pendingCancellation)
+			a.at(t, id, giveUp)
+			a.svc.Reconcile(t.Context())
+			if cancels := a.pay.cancelCalls(); len(cancels) != 1 || cancels[0] != id || len(a.pay.readCalls()) != reads {
+				t.Fatalf("at the give-up time: cancellations %v, %d more reads; want one for %s and no read", cancels, len(a.pay.readCalls())-reads, id)
+			}
+		})
+	}
+
+	// givenUp returns an order at its give-up time whose cancellation
+	// payment-api answers as cancel says.
+	givenUp := func(t *testing.T, cancel func(string) (int, string)) (*testAPI, string) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.cancelling(cancel)
+		return a, id
+	}
+
+	t.Run("REC-12 a cancelled answer fails the order and writes one payment_failed event, reason timed_out, in the same transaction", func(t *testing.T) {
+		a, id := givenUp(t, cancelledPayment)
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+		a.at(t, id, 15*time.Minute)
+		a.svc.Reconcile(t.Context())
+		if got := a.status(t, id); got != StatusPendingPayment {
+			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
+		}
+		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+		a.at(t, id, 16*time.Minute)
+		a.svc.Reconcile(t.Context())
+		failed := a.events(t, id, TypeOrderPaymentFailed)
+		if got := a.status(t, id); got != StatusPaymentFailed || len(failed) != 1 {
+			t.Fatalf("the order is %s with %d payment_failed events, want payment_failed with 1", got, len(failed))
+		}
+		if err := checkPaymentFailed(failed[0], id, "timed_out"); err != nil {
+			t.Fatalf("%v\n%s", err, failed[0])
+		}
+	})
+
+	t.Run("REC-13 a succeeded answer that matches the order marks it paid and writes one order.placed in the same transaction", func(t *testing.T) {
+		a, id := givenUp(t, payment("succeeded", orderTotal))
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+		a.at(t, id, 15*time.Minute)
+		a.svc.Reconcile(t.Context())
+		if got := a.status(t, id); got != StatusPendingPayment {
+			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
+		}
+		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+		a.at(t, id, 16*time.Minute)
+		a.svc.Reconcile(t.Context())
+		placed := a.events(t, id, TypeOrderPlaced)
+		if got := a.status(t, id); got != StatusPaid || len(placed) != 1 || len(a.events(t, id, TypeOrderPaymentFailed)) != 0 {
+			t.Fatalf("the order is %s with %d order.placed events, want paid with 1 and no payment_failed", got, len(placed))
+		}
+		if err := checkOrderPlaced(placed[0]); err != nil {
+			t.Fatalf("%v\n%s", err, placed[0])
+		}
+	})
+
+	t.Run("REC-14 a failed answer fails the order with the decline code and writes one payment_failed event, reason declined, in the same transaction", func(t *testing.T) {
+		a, id := givenUp(t, failedPayment)
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+		a.at(t, id, 15*time.Minute)
+		a.svc.Reconcile(t.Context())
+		if got := a.status(t, id); got != StatusPendingPayment {
+			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
+		}
+		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+		a.at(t, id, 16*time.Minute)
+		a.svc.Reconcile(t.Context())
+		failed := a.events(t, id, TypeOrderPaymentFailed)
+		if got := a.status(t, id); got != StatusPaymentFailed || len(failed) != 1 {
+			t.Fatalf("the order is %s with %d payment_failed events, want payment_failed with 1", got, len(failed))
+		}
+		if err := checkPaymentFailed(failed[0], id, "declined"); err != nil {
+			t.Fatalf("%v\n%s", err, failed[0])
+		}
+		if n := a.count(t, `SELECT count(*) FROM orders WHERE id = $1 AND decline_code = 'insufficient_funds'`, id); n != 1 {
+			t.Error("the order does not hold the decline code")
+		}
+	})
+
+	t.Run("REC-15 while the cancellation answers 202 pending it is asked again every 60 seconds, with no last attempt", func(t *testing.T) {
+		a, id := givenUp(t, pendingCancellation)
+		// Two hours of unanswered cancellations, the first at the give-up time.
+		for minute := 15; minute <= 135; minute++ {
+			age := time.Duration(minute) * time.Minute
+			if minute > 15 {
+				a.at(t, id, age-time.Second)
+				if n := a.svc.Reconcile(t.Context()); n != 0 {
+					t.Fatalf("one second before minute %d: %d orders reconciled, want none", minute, n)
+				}
+			}
+			a.at(t, id, age)
+			if n := a.svc.Reconcile(t.Context()); n != 1 || len(a.pay.cancelCalls()) != minute-14 {
+				t.Fatalf("at minute %d: %d orders reconciled, %d cancellations asked in all; want 1 and %d", minute, n, len(a.pay.cancelCalls()), minute-14)
+			}
+		}
+		if got := a.status(t, id); got != StatusPendingPayment || len(a.pay.readCalls()) != 0 {
+			t.Errorf("the order is %s after %d reads, want pending_payment and no read", got, len(a.pay.readCalls()))
+		}
+	})
+
+	t.Run("REC-16 no charge is sent at or past the give-up time, although payment-api has no record of the order", func(t *testing.T) {
+		a, id := givenUp(t, pendingCancellation) // reads answer 404
+		a.at(t, id, 15*time.Minute)
+		a.svc.Reconcile(t.Context())
+		a.at(t, id, 2*time.Hour)
+		a.svc.Reconcile(t.Context())
+		if calls, cancels := a.pay.calls(), a.pay.cancelCalls(); len(calls) != 1 || len(cancels) != 2 {
+			t.Fatalf("payment-api saw %d charge requests and %d cancellations, want only the checkout's charge and 2 cancellations", len(calls), len(cancels))
+		}
+	})
+
+	t.Run("REC-16 no charge is sent when the give-up time passes while payment-api answers the read with 404", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.reading(func(orderID string) (int, string) {
+			a.at(t, id, 15*time.Minute) // the answer took until the give-up time
+			return http.StatusNotFound, `{"status":404}`
+		})
+		pending := reconciled("pending")
+		a.at(t, id, 15*time.Minute-time.Second)
+		if n := a.svc.Reconcile(t.Context()); n != 1 {
+			t.Fatalf("%d orders reconciled, want 1", n)
+		}
+		if calls := a.pay.calls(); len(calls) != 1 || a.status(t, id) != StatusPendingPayment {
+			t.Fatalf("payment-api saw %d charge requests and the order is %s; want only the checkout's charge and pending_payment", len(calls), a.status(t, id))
+		}
+		if got := reconciled("pending") - pending; got != 1 {
+			t.Errorf("pending counted %v times, want 1", got)
+		}
+	})
+}

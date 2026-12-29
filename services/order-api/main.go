@@ -71,6 +71,8 @@ func serve(ctx context.Context) error {
 	shippingURL := env.URL("SHIPPING_API_URL")
 	shippingTimeout := env.Duration("SHIPPING_TIMEOUT", 150*time.Millisecond)
 	env.Check(shippingTimeout <= 500*time.Millisecond, "SHIPPING_TIMEOUT must be at most 500ms, the checkout latency objective")
+	giveUpAfter := env.Duration("PAYMENT_GIVE_UP_AFTER", 15*time.Minute)
+	env.Check(giveUpAfter >= time.Minute, "PAYMENT_GIVE_UP_AFTER must be at least 1m: a shorter one cancels charges the provider is still settling")
 	ratesFile := env.Required("FLAT_RATES_FILE")
 	brokerURL := rabbitmq.URLFromEnv(env)
 	tokenKey, keyErr := base64.StdEncoding.DecodeString(env.Secret("ORDER_TOKEN_KEY"))
@@ -108,7 +110,7 @@ func serve(ctx context.Context) error {
 	go store.RunPendingGauge(ctx, 30*time.Second, log)
 	// shipping-api never gates readiness: without it, orders ship at the flat rate.
 	svc := order.NewService(store, order.NewPayments(paymentURL),
-		order.NewShippingQuotes(shippingURL, shippingTimeout, log), rates, log)
+		order.NewShippingQuotes(shippingURL, shippingTimeout, log), rates, giveUpAfter, log)
 	// The relay runs beside checkout but never gates it: with the broker
 	// down, orders are still taken and their events wait in the outbox.
 	relay := outbox.NewRelay(pool, rabbitmq.NewPublisher(brokerURL, service+" outbox relay"), log)

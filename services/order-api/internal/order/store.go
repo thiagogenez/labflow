@@ -191,17 +191,27 @@ func (s *Store) load(ctx context.Context, query, arg string, extra ...any) (Orde
 
 // ClaimDue takes the pending order most overdue for a reconciliation.
 // Claiming it schedules its next one, which is also the lease that keeps
-// other replicas away: twice as long after each claim, from 30 seconds up to
+// other replicas away. Before the order's give-up time, giveUpAfter after
+// its creation, that is twice as long after each claim, from 30 seconds up
+// to reconcileMaxWait, but no later than the give-up time, so the
+// cancellation is asked on time, and never sooner than reconcileTimeout, so
+// the lease outlasts the work. From the give-up time on it is
 // reconcileMaxWait.
-func (s *Store) ClaimDue(ctx context.Context, now time.Time) (Order, bool, error) {
+func (s *Store) ClaimDue(ctx context.Context, now time.Time, giveUpAfter time.Duration) (Order, bool, error) {
 	var id string
 	// The exponent is bounded, so the count can grow without end.
 	err := s.pool.QueryRow(ctx, `UPDATE orders SET reconciliations = reconciliations + 1,
-			reconcile_at = $1::timestamptz + make_interval(secs => least($3::float8, $2::float8 * power(2, least(reconciliations + 1, 2))))
+			reconcile_at = CASE WHEN created_at + make_interval(secs => $4) <= $1::timestamptz
+				THEN $1::timestamptz + make_interval(secs => $3)
+				ELSE least(
+					$1::timestamptz + make_interval(secs => least($3::float8, $2::float8 * power(2, least(reconciliations + 1, 2)))),
+					greatest(created_at + make_interval(secs => $4), $1::timestamptz + make_interval(secs => $5)))
+				END
 		WHERE id = (
 			SELECT id FROM orders WHERE status = 'pending_payment' AND reconcile_at <= $1
 			ORDER BY reconcile_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING id::text`, now, reconcileFirstWait.Seconds(), reconcileMaxWait.Seconds()).Scan(&id)
+		RETURNING id::text`, now, reconcileFirstWait.Seconds(), reconcileMaxWait.Seconds(),
+		giveUpAfter.Seconds(), reconcileTimeout.Seconds()).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Order{}, false, nil
 	}

@@ -59,14 +59,17 @@ type Service struct {
 	quotes   *ShippingQuotes
 	rates    FlatRates
 	log      *slog.Logger
+	// giveUpAfter is how long after an order's creation the reconciler stops
+	// waiting for its payment and has it cancelled (D51).
+	giveUpAfter time.Duration
 	// now is the reconciler's clock; tests move it instead of waiting.
 	now func() time.Time
 }
 
-// NewService wires the store, the payment-api and shipping-api clients and
-// the flat rates.
-func NewService(store *Store, payments *Payments, quotes *ShippingQuotes, rates FlatRates, log *slog.Logger) *Service {
-	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, log: log, now: time.Now}
+// NewService wires the store, the payment-api and shipping-api clients, the
+// flat rates and the reconciler's give-up time.
+func NewService(store *Store, payments *Payments, quotes *ShippingQuotes, rates FlatRates, giveUpAfter time.Duration, log *slog.Logger) *Service {
+	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, giveUpAfter: giveUpAfter, log: log, now: time.Now}
 }
 
 // Quote prices the items for a destination, storing nothing. Shipping costs

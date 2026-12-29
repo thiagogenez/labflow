@@ -69,7 +69,7 @@ func (s *Service) Reconcile(ctx context.Context) int {
 	for range reconcileWorkers {
 		wg.Go(func() {
 			for ctx.Err() == nil {
-				o, ok, err := s.store.ClaimDue(ctx, s.now())
+				o, ok, err := s.store.ClaimDue(ctx, s.now(), s.giveUpAfter)
 				if err != nil && ctx.Err() == nil {
 					s.log.WarnContext(ctx, "claim of a pending order failed", "error", err)
 				}
@@ -107,10 +107,20 @@ func (s *Service) reconcile(ctx context.Context, o Order) {
 // settle reads the order's payment, records what it settles, and returns
 // what it found.
 func (s *Service) settle(ctx context.Context, o Order) (string, error) {
-	res, err := s.payments.Get(ctx, o)
-	if err == nil && res.Outcome == outcomeNoRecord {
+	var res paymentResult
+	var err error
+	if s.givenUp(o) {
+		// The payment never settled: have it cancelled and follow the answer,
+		// which may still be a charge that succeeded (D51).
+		res, err = s.payments.Cancel(ctx, o)
+	} else if res, err = s.payments.Get(ctx, o); err == nil && res.Outcome == outcomeNoRecord {
 		// The checkout's charge never reached payment-api: send it again,
-		// under the order's key. Nothing else allows a charge from here.
+		// under the order's key, unless the give-up time came meanwhile;
+		// then the next reconciliation cancels. Nothing else allows a charge
+		// from here.
+		if s.givenUp(o) {
+			return outcomePending, nil
+		}
 		s.log.InfoContext(ctx, "payment-api has no payment for the order; sending the charge again", "order_id", o.ID)
 		res, err = s.payments.Pay(ctx, o)
 	}
@@ -138,6 +148,11 @@ func (s *Service) settle(ctx context.Context, o Order) (string, error) {
 		s.log.ErrorContext(ctx, "payment-api answered a payment that is not the order's; the order stays pending", "order_id", o.ID)
 	}
 	return res.Outcome, nil
+}
+
+// givenUp reports whether the order is at or past its give-up time.
+func (s *Service) givenUp(o Order) bool {
+	return !s.now().Before(o.CreatedAt.Add(s.giveUpAfter))
 }
 
 // outcomeFailed is the reconciliation counter's label for an order found

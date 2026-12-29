@@ -112,6 +112,33 @@ func (p *Payments) Get(ctx context.Context, o Order) (paymentResult, error) {
 	return parsePayment(o, raw), nil
 }
 
+// Cancel asks payment-api to cancel the order's charge and returns the
+// payment as the cancellation left it; pending when payment-api answers 202,
+// because the provider did not confirm the cancellation yet. For an order it
+// has no payment for, payment-api records a cancelled one, which is never
+// charged afterwards (D51).
+func (p *Payments) Cancel(ctx context.Context, o Order) (paymentResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base.JoinPath("/v1/payments", o.ID, "cancel").String(), nil)
+	if err != nil {
+		return paymentResult{}, err
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return paymentResult{}, fmt.Errorf("%w: %w", errUnknownOutcome, err)
+	}
+	defer func() { _ = resp.Body.Close() }() // a failed close of a read body loses nothing
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	switch {
+	case err != nil || len(raw) > maxResponseBytes:
+		return paymentResult{}, fmt.Errorf("%w: unreadable %d answer to the cancellation", errUnknownOutcome, resp.StatusCode)
+	case resp.StatusCode == http.StatusAccepted:
+		return paymentResult{Outcome: outcomePending}, nil
+	case resp.StatusCode != http.StatusOK:
+		return paymentResult{}, fmt.Errorf("%w: payment-api answered the cancellation with %d", errUnknownOutcome, resp.StatusCode)
+	}
+	return parsePayment(o, raw), nil
+}
+
 // parsePayment judges a payment as payment-api renders it against the order:
 // only a succeeded payment of the order's ID, amount and currency is paid,
 // and anything that is not this order's payment is a mismatch.
