@@ -28,11 +28,9 @@ const (
 	// cancellations run late by the backlog, which the oldest-age gauge
 	// shows, and payment-api meets no burst when it comes back.
 	reconcileWorkers = 4
-	// reconcileTimeout bounds one reconciliation: two calls to payment-api
-	// and the writes. The shortest lease a claim gives is as long, so under a
-	// slow database a reconciliation can outlast its lease; the second one
-	// then repeats calls that payment-api answers alike, and the status guard
-	// lets only one of them settle the order.
+	// reconcileTimeout bounds one reconciliation, from its claim on: two
+	// calls to payment-api and the writes. A lease shorter than this, as the
+	// last one before the give-up time can be, bounds it instead.
 	reconcileTimeout = 15 * time.Second
 )
 
@@ -75,16 +73,8 @@ func (s *Service) Reconcile(ctx context.Context) int {
 	var wg sync.WaitGroup
 	for range reconcileWorkers {
 		wg.Go(func() {
-			for ctx.Err() == nil {
-				o, ok, err := s.store.ClaimDue(ctx, s.now(), s.giveUpAfter)
-				if err != nil && ctx.Err() == nil {
-					s.log.WarnContext(ctx, "claim of a pending order failed", "error", err)
-				}
-				if err != nil || !ok {
-					return
-				}
+			for ctx.Err() == nil && s.reconcileNext(ctx) {
 				worked.Add(1)
-				s.reconcile(ctx, o)
 			}
 		})
 	}
@@ -92,14 +82,44 @@ func (s *Service) Reconcile(ctx context.Context) int {
 	return int(worked.Load())
 }
 
+// reconcileNext claims the order most overdue and reconciles it, and reports
+// whether there was one. All of it, the claim and the loading of the order
+// included, ends with the claim's lease or after reconcileTimeout, whichever
+// comes first: when the lease ends another replica may claim the order, and
+// before the give-up time the lease never passes it, so no call made for a
+// read is still being sent after it. The work goes on when ctx ends, so a
+// shutdown cuts no call short.
+func (s *Service) reconcileNext(ctx context.Context) bool {
+	started := time.Now()
+	work, cancel := context.WithDeadline(context.WithoutCancel(ctx), started.Add(reconcileTimeout))
+	defer cancel()
+	o, lease, claimed, err := s.store.ClaimDue(work, s.now(), s.giveUpAfter)
+	if !claimed {
+		if err != nil && ctx.Err() == nil {
+			s.log.WarnContext(ctx, "claim of a pending order failed", "error", err)
+		}
+		return false
+	}
+	if lease < reconcileTimeout {
+		var release context.CancelFunc
+		work, release = context.WithDeadline(work, started.Add(lease))
+		defer release()
+	}
+	if err != nil {
+		// Claimed, and its next reconciliation scheduled, but not loaded.
+		reconciliations.WithLabelValues(outcomeUnknown).Inc()
+		s.log.WarnContext(ctx, "order not reconciled; it stays pending", "order_id", o.ID, "error", err)
+		return true
+	}
+	s.reconcile(work, o)
+	return true
+}
+
 // reconcile reads the order's payment and settles the order if the payment
 // is settled; its claim has already scheduled the next reconciliation. It
-// goes on when ctx ends, so a shutdown cuts no call short, and runs as a
-// child of the checkout that created the order, so the event of an order
-// settled here continues that trace (D61).
+// runs as a child of the checkout that created the order, so the event of an
+// order settled here continues that trace (D61).
 func (s *Service) reconcile(ctx context.Context, o Order) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconcileTimeout)
-	defer cancel()
 	ctx, span := tracer.Start(propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": o.TraceParent}),
 		"reconcile order payment", trace.WithAttributes(attribute.String("labflow.order_id", o.ID)))
 	defer span.End()

@@ -54,6 +54,7 @@ type fakePayments struct {
 	read     func(orderID string) (int, string)
 	cancels  []string
 	cancel   func(orderID string) (int, string)
+	stalled  chan time.Duration
 }
 
 func (f *fakePayments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -75,9 +76,16 @@ func (f *fakePayments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if id, ok := strings.CutPrefix(r.URL.Path, "/v1/payments/"); ok && r.Method == http.MethodGet {
 		f.mu.Lock()
 		f.reads = append(f.reads, id)
-		read := f.read
+		read, stalled := f.read, f.stalled
 		f.mu.Unlock()
 		status, body := http.StatusNotFound, `{"type":"about:blank","title":"Not Found","status":404,"detail":"no payment for this order"}`
+		if stalled != nil {
+			// Hold the read until order-api gives the call up, and say how long that took.
+			started := time.Now()
+			<-r.Context().Done()
+			stalled <- time.Since(started)
+			return
+		}
 		if read != nil {
 			status, body = read(id)
 		}
@@ -124,6 +132,14 @@ func (f *fakePayments) cancelCalls() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.cancels...)
+}
+
+// stallReads makes the stand-in hold every read until its caller gives up,
+// and report on the channel how long the caller waited.
+func (f *fakePayments) stallReads(waited chan time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stalled = waited
 }
 
 // readCalls returns the order IDs whose payment was read, in order.

@@ -197,6 +197,20 @@ func TestReconcilerLeavesAnUnsettledOrderPending(t *testing.T) {
 		"a payment of another order": func(string) (int, string) {
 			return http.StatusOK, `{"order_id":"0190aa52-7a3c-7e41-9d6b-5d2c3a1b9f00","status":"succeeded","amount":13240,"currency":"EUR"}`
 		},
+		// A failed or cancelled payment that names an amount or a currency
+		// must name the order's: only one cancelled before any charge names none.
+		"a failed payment of another amount": func(id string) (int, string) {
+			return http.StatusOK, `{"order_id":"` + id + `","status":"failed","amount":1,"currency":"EUR","decline_code":"insufficient_funds"}`
+		},
+		"a failed payment in another currency": func(id string) (int, string) {
+			return http.StatusOK, `{"order_id":"` + id + `","status":"failed","amount":13240,"currency":"USD","decline_code":"insufficient_funds"}`
+		},
+		"a cancelled payment of another amount": func(id string) (int, string) {
+			return http.StatusOK, `{"order_id":"` + id + `","status":"cancelled","amount":1,"currency":"EUR"}`
+		},
+		"a cancelled payment with a currency and no amount": func(id string) (int, string) {
+			return http.StatusOK, `{"order_id":"` + id + `","status":"cancelled","currency":"USD"}`
+		},
 	} {
 		t.Run("REC-09 leaves the order pending after "+name, func(t *testing.T) {
 			a := newAPI(t)
@@ -205,8 +219,8 @@ func TestReconcilerLeavesAnUnsettledOrderPending(t *testing.T) {
 			mismatches := reconciled("mismatch")
 			a.at(t, id, 15*time.Second)
 			a.svc.Reconcile(t.Context())
-			if got := a.status(t, id); got != StatusPendingPayment || len(a.events(t, id, TypeOrderPlaced)) != 0 {
-				t.Fatalf("the order is %s with %d events, want pending_payment with none", got, len(a.events(t, id, TypeOrderPlaced)))
+			if got, events := a.status(t, id), a.count(t, `SELECT count(*) FROM outbox`); got != StatusPendingPayment || events != 0 {
+				t.Fatalf("the order is %s with %d events, want pending_payment with none", got, events)
 			}
 			if got := reconciled("mismatch") - mismatches; got != 1 {
 				t.Errorf("mismatch counted %v times, want 1", got)
@@ -577,7 +591,8 @@ func (a *testAPI) dueAt(t *testing.T, orderID string) time.Duration {
 }
 
 func TestReconcilerGivesUp(t *testing.T) {
-	for _, giveUp := range []time.Duration{15 * time.Minute, 2 * time.Minute} {
+	// 1m50s falls 5 seconds after a read: the lease of that read ends at it.
+	for _, giveUp := range []time.Duration{15 * time.Minute, 2 * time.Minute, 110 * time.Second} {
 		t.Run(fmt.Sprintf("REC-11 at the give-up time of %v the cancellation is asked in place of the read", giveUp), func(t *testing.T) {
 			a := newAPI(t)
 			a.svc.giveUpAfter = giveUp
@@ -684,6 +699,63 @@ func TestReconcilerGivesUp(t *testing.T) {
 		}
 	})
 
+	t.Run("REC-16 a reconciliation's calls end with its lease, which never passes the give-up time", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		// payment-api holds the read until order-api gives the call up.
+		gaveUp := make(chan time.Duration, 1)
+		a.pay.reading(func(string) (int, string) { return 0, "" })
+		a.pay.stallReads(gaveUp)
+		unknown := reconciled("unknown")
+		a.at(t, id, 15*time.Minute-300*time.Millisecond) // the lease is the 300 ms left
+		started := time.Now()
+		a.svc.Reconcile(t.Context())
+		if took := time.Since(started); took > 3*time.Second {
+			t.Fatalf("the reconciliation took %v, want it ended by its lease of 300 ms", took)
+		}
+		select {
+		case held := <-gaveUp:
+			if held > 2*time.Second {
+				t.Errorf("order-api waited %v for the read, want about 300 ms", held)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the read was never given up")
+		}
+		if calls, got := a.pay.calls(), a.status(t, id); len(calls) != 1 || got != StatusPendingPayment || reconciled("unknown")-unknown != 1 {
+			t.Errorf("%d charge requests, order %s, unknown counted %v times; want the checkout's charge only, pending_payment and 1",
+				len(calls), got, reconciled("unknown")-unknown)
+		}
+	})
+
+	t.Run("REC-16 the time a claim spends loading the order counts against its lease", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.reading(payment("pending", orderTotal))
+		unknown := reconciled("unknown")
+		// The order's lines cannot be read while this transaction holds the table.
+		held, err := a.pool.Begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = held.Rollback(context.Background()) }()
+		if _, err := held.Exec(t.Context(), `LOCK TABLE order_lines IN ACCESS EXCLUSIVE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		a.at(t, id, 15*time.Minute-300*time.Millisecond) // the lease is the 300 ms left
+		done := make(chan int, 1)
+		go func() { done <- a.svc.Reconcile(context.Background()) }()
+		time.Sleep(time.Second) // well past the lease
+		if err := held.Rollback(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if n := <-done; n != 1 {
+			t.Fatalf("%d orders claimed, want 1", n)
+		}
+		if reads := a.pay.readCalls(); len(reads) != 0 || reconciled("unknown")-unknown != 1 {
+			t.Errorf("after the lease ended: %d reads reached payment-api, unknown counted %v times; want none and 1", len(reads), reconciled("unknown")-unknown)
+		}
+	})
+
 	t.Run("REC-16 no charge is sent when the give-up time passes while payment-api answers the read with 404", func(t *testing.T) {
 		a := newAPI(t)
 		id := pendingOrder(t, a)
@@ -691,16 +763,20 @@ func TestReconcilerGivesUp(t *testing.T) {
 			a.at(t, id, 15*time.Minute) // the answer took until the give-up time
 			return http.StatusNotFound, `{"status":404}`
 		})
+		a.pay.cancelling(pendingCancellation)
 		pending := reconciled("pending")
 		a.at(t, id, 15*time.Minute-time.Second)
-		if n := a.svc.Reconcile(t.Context()); n != 1 {
-			t.Fatalf("%d orders reconciled, want 1", n)
+		// The read, which sends no charge; then, the give-up time having
+		// come, the cancellation.
+		if n := a.svc.Reconcile(t.Context()); n != 2 {
+			t.Fatalf("%d reconciliations, want the read and then the cancellation", n)
 		}
-		if calls := a.pay.calls(); len(calls) != 1 || a.status(t, id) != StatusPendingPayment {
-			t.Fatalf("payment-api saw %d charge requests and the order is %s; want only the checkout's charge and pending_payment", len(calls), a.status(t, id))
+		if calls, cancels := a.pay.calls(), a.pay.cancelCalls(); len(calls) != 1 || len(cancels) != 1 || a.status(t, id) != StatusPendingPayment {
+			t.Fatalf("payment-api saw %d charge requests and %d cancellations, and the order is %s; want only the checkout's charge, 1 cancellation and pending_payment",
+				len(calls), len(cancels), a.status(t, id))
 		}
-		if got := reconciled("pending") - pending; got != 1 {
-			t.Errorf("pending counted %v times, want 1", got)
+		if got := reconciled("pending") - pending; got != 2 {
+			t.Errorf("pending counted %v times, want 2", got)
 		}
 	})
 }
@@ -744,59 +820,76 @@ func TestReconcilerSettlesEachOrderOnce(t *testing.T) {
 		}
 	})
 
-	// race runs a checkout retry and the reconciler on the same pending
-	// orders at once, and returns each order's events by type.
-	race := func(t *testing.T, a *testAPI, respond func(payRequest) (int, string), read func(string) (int, string)) map[string]map[string]int {
-		const orders = 12
-		keys := make([]string, orders)
-		ids := make([]string, orders)
-		a.pay.answer(pendingAtProvider)
-		for i := range keys {
-			keys[i] = uuid.NewString()
-			w, out := a.do(t, http.MethodPost, "/v1/orders", keys[i], "", checkoutBody(nil))
+	// A checkout retry and the reconciler both find the order pending, each
+	// with its answer from payment-api in hand; then one settles the order
+	// before the other tries.
+	for _, tt := range []struct {
+		name            string
+		respond         func(payRequest) (int, string)
+		read            func(string) (int, string)
+		reconcilerFirst bool
+		wantStatus      string
+		wantPlaced      int
+		wantFailed      int
+	}{
+		{"REC-19 both find the order paid, the reconciler writes first: one order.placed",
+			paid, payment("succeeded", orderTotal), true, StatusPaid, 1, 0},
+		{"REC-19 both find the order paid, the checkout retry writes first: one order.placed",
+			paid, payment("succeeded", orderTotal), false, StatusPaid, 1, 0},
+		{"REC-19 both find the payment failed, the reconciler writes first: one payment_failed",
+			declined, failedPayment, true, StatusPaymentFailed, 0, 1},
+		{"REC-19 both find the payment failed, the checkout's own 402 writes first: no event",
+			declined, failedPayment, false, StatusPaymentFailed, 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newAPI(t)
+			key := uuid.NewString()
+			a.pay.answer(pendingAtProvider)
+			w, out := a.do(t, http.MethodPost, "/v1/orders", key, "", checkoutBody(nil))
 			if w.Code != http.StatusAccepted {
 				t.Fatalf("checkout answered %d %v", w.Code, out)
 			}
-			ids[i] = out["order_id"].(string)
-			a.forget(t, keys[i])
-		}
-		a.pay.answer(respond)
-		a.pay.reading(read)
-		a.at(t, ids[orders-1], 15*time.Second)
-		var wg sync.WaitGroup
-		wg.Go(func() { a.svc.Reconcile(t.Context()) })
-		for _, key := range keys {
+			id := out["order_id"].(string)
+			a.forget(t, key)
+			// payment-api holds each answer until the test lets it go.
+			arrived := make(chan string, 2)
+			letRead, letCharge := make(chan struct{}), make(chan struct{})
+			a.pay.reading(func(orderID string) (int, string) {
+				arrived <- "read"
+				<-letRead
+				return tt.read(orderID)
+			})
+			a.pay.answer(func(req payRequest) (int, string) {
+				arrived <- "charge"
+				<-letCharge
+				return tt.respond(req)
+			})
+			a.at(t, id, 15*time.Second)
+			var wg sync.WaitGroup
+			wg.Go(func() { a.svc.Reconcile(context.Background()) })
 			wg.Go(func() { a.do(t, http.MethodPost, "/v1/orders", key, "", checkoutBody(nil)) })
-		}
-		wg.Wait()
-		events := map[string]map[string]int{}
-		for _, id := range ids {
-			events[id] = map[string]int{
-				TypeOrderPlaced:             len(a.events(t, id, TypeOrderPlaced)),
-				TypeOrderPaymentFailed:      len(a.events(t, id, TypeOrderPaymentFailed)),
-				"status " + a.status(t, id): 1,
+			<-arrived
+			<-arrived // both have loaded the order as pending
+			first, second := letCharge, letRead
+			if tt.reconcilerFirst {
+				first, second = letRead, letCharge
 			}
-		}
-		return events
+			close(first)
+			for deadline := time.Now().Add(5 * time.Second); a.status(t, id) == StatusPendingPayment; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					close(second)
+					t.Fatal("the first settler did not settle the order")
+				}
+			}
+			close(second)
+			wg.Wait()
+			placed, failed := len(a.events(t, id, TypeOrderPlaced)), len(a.events(t, id, TypeOrderPaymentFailed))
+			if got := a.status(t, id); got != tt.wantStatus || placed != tt.wantPlaced || failed != tt.wantFailed {
+				t.Errorf("the order is %s with %d order.placed and %d payment_failed events; want %s with %d and %d",
+					got, placed, failed, tt.wantStatus, tt.wantPlaced, tt.wantFailed)
+			}
+		})
 	}
-
-	t.Run("REC-19 a checkout retry and the reconciler paying the same order write one order.placed", func(t *testing.T) {
-		a := newAPI(t)
-		for id, got := range race(t, a, paid, payment("succeeded", orderTotal)) {
-			if got["status "+StatusPaid] != 1 || got[TypeOrderPlaced] != 1 || got[TypeOrderPaymentFailed] != 0 {
-				t.Errorf("order %s: %v; want paid with one order.placed and no payment_failed", id, got)
-			}
-		}
-	})
-
-	t.Run("REC-19 a checkout retry and the reconciler failing the same order write at most one payment_failed", func(t *testing.T) {
-		a := newAPI(t)
-		for id, got := range race(t, a, declined, failedPayment) {
-			if got["status "+StatusPaymentFailed] != 1 || got[TypeOrderPaymentFailed] > 1 || got[TypeOrderPlaced] != 0 {
-				t.Errorf("order %s: %v; want payment_failed with at most one payment_failed and no order.placed", id, got)
-			}
-		}
-	})
 
 	t.Run("REC-20 a settled order gets no second event, whatever payment-api says later", func(t *testing.T) {
 		a := newAPI(t)

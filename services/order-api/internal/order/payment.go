@@ -163,19 +163,22 @@ func parsePayment(o Order, raw []byte) paymentResult {
 	if json.Unmarshal(raw, &p) != nil || p.OrderID != o.ID {
 		return paymentResult{Outcome: outcomeMismatch}
 	}
-	// A payment that failed or was cancelled is matched on the order alone:
-	// one cancelled before any charge was requested has no amount.
+	// A charge is the order's only with its amount and currency. A payment
+	// cancelled before any charge was requested names neither.
+	priced := p.Amount == o.Priced.Totals.Gross && p.Currency == currency
 	switch p.Status {
 	case "succeeded":
-		if p.Amount == o.Priced.Totals.Gross && p.Currency == currency {
+		if priced {
 			return paymentResult{Outcome: outcomePaid}
 		}
 	case "failed":
-		if declineCode.MatchString(p.DeclineCode) {
+		if priced && declineCode.MatchString(p.DeclineCode) {
 			return paymentResult{Outcome: outcomeDeclined, DeclineCode: p.DeclineCode}
 		}
 	case "cancelled":
-		return paymentResult{Outcome: outcomeCancelled}
+		if priced || (p.Amount == 0 && p.Currency == "") {
+			return paymentResult{Outcome: outcomeCancelled}
+		}
 	case "pending":
 		return paymentResult{Outcome: outcomePending}
 	}

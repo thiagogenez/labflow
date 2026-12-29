@@ -191,36 +191,40 @@ func (s *Store) load(ctx context.Context, query, arg string, extra ...any) (Orde
 
 // ClaimDue takes the pending order most overdue for a reconciliation.
 // Claiming it schedules its next one, which is also the lease that keeps
-// other replicas away. Before the order's give-up time, giveUpAfter after
-// its creation, that is twice as long after each claim, from 30 seconds up
-// to reconcileMaxWait, but no later than the give-up time, so the
-// cancellation is asked on time, and never sooner than reconcileTimeout, so
-// the lease outlasts the work. From the give-up time on it is
-// reconcileMaxWait.
-func (s *Store) ClaimDue(ctx context.Context, now time.Time, giveUpAfter time.Duration) (Order, bool, error) {
+// other replicas away, and ClaimDue returns how long that is. Before the
+// order's give-up time, giveUpAfter after its creation, the lease is twice
+// as long after each claim, from 30 seconds up to reconcileMaxWait, and ends
+// at the give-up time at the latest, so the cancellation is asked on time.
+// From the give-up time on it is reconcileMaxWait. claimed is true once the
+// claim is committed, also when the order could then not be loaded.
+func (s *Store) ClaimDue(ctx context.Context, now time.Time, giveUpAfter time.Duration) (o Order, lease time.Duration, claimed bool, err error) {
 	var id string
+	var seconds float64
 	// The exponent is bounded against overflow only, so the count can grow
 	// without end; reconcileMaxWait is the cap.
-	err := s.pool.QueryRow(ctx, `UPDATE orders SET reconciliations = reconciliations + 1,
+	err = s.pool.QueryRow(ctx, `UPDATE orders SET reconciliations = reconciliations + 1,
 			reconcile_at = CASE WHEN created_at + make_interval(secs => $4) <= $1::timestamptz
 				THEN $1::timestamptz + make_interval(secs => $3)
 				ELSE least(
 					$1::timestamptz + make_interval(secs => least($3::float8, $2::float8 * power(2, least(reconciliations + 1, 30)))),
-					greatest(created_at + make_interval(secs => $4), $1::timestamptz + make_interval(secs => $5)))
+					created_at + make_interval(secs => $4))
 				END
 		WHERE id = (
 			SELECT id FROM orders WHERE status = 'pending_payment' AND reconcile_at <= $1
 			ORDER BY reconcile_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING id::text`, now, reconcileFirstWait.Seconds(), reconcileMaxWait.Seconds(),
-		giveUpAfter.Seconds(), reconcileTimeout.Seconds()).Scan(&id)
+		RETURNING id::text, extract(epoch FROM reconcile_at - $1::timestamptz)::float8`,
+		now, reconcileFirstWait.Seconds(), reconcileMaxWait.Seconds(), giveUpAfter.Seconds()).Scan(&id, &seconds)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Order{}, false, nil
+		return Order{}, 0, false, nil
 	}
 	if err != nil {
-		return Order{}, false, err
+		return Order{}, 0, false, err
 	}
-	o, err := s.Get(ctx, id)
-	return o, err == nil, err
+	lease = time.Duration(seconds * float64(time.Second))
+	if o, err = s.Get(ctx, id); err != nil {
+		return Order{ID: id}, lease, true, err
+	}
+	return o, lease, true, nil
 }
 
 // MarkPaid records a pending order as paid and writes its order.placed event to
@@ -238,7 +242,7 @@ func (s *Store) MarkPaid(ctx context.Context, orderID, eventID string, payload [
 		changed = true
 		return outbox.Write(ctx, tx, outbox.Event{ID: eventID, Topic: outboxTopic, AggregateID: orderID, Type: TypeOrderPlaced, Payload: payload})
 	})
-	return changed, err
+	return changed && err == nil, err
 }
 
 // MarkFailed records a pending order whose payment failed, with the

@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/thiagogenez/labflow/libs/go/idempotency"
 	"github.com/thiagogenez/labflow/libs/go/outbox"
@@ -247,11 +248,24 @@ func TestUpgradeGivesEveryPendingOrderADueTime(t *testing.T) {
 	}
 }
 
-// The index of orders due is built without blocking checkout: with a write
-// open on orders, the build waits for it while further orders are stored. An
-// interrupted build leaves the index invalid, and the migration, run again,
-// replaces it.
-func TestReconcileIndexIsBuiltBesideWritesAndRebuiltWhenInvalid(t *testing.T) {
+// orderIndex returns whether the index of the orders due is valid, and its
+// definition.
+func orderIndex(ctx context.Context, t *testing.T, pool *pgxpool.Pool) (valid bool, definition string) {
+	t.Helper()
+	if err := pool.QueryRow(ctx, `SELECT indisvalid, pg_get_indexdef(indexrelid) FROM pg_index
+		WHERE indexrelid = 'orders_reconcile_due'::regclass`).Scan(&valid, &definition); err != nil {
+		t.Fatal(err)
+	}
+	return valid, definition
+}
+
+const dueIndex = "(reconcile_at) WHERE (status = 'pending_payment'::text)"
+
+// The index of the orders due is built without blocking checkout: with a
+// write open on orders, the build itself waits for it while further orders
+// are stored. A plain CREATE INDEX would queue its lock behind the open
+// write and make every later write wait.
+func TestReconcileIndexIsBuiltBesideWrites(t *testing.T) {
 	ctx := t.Context()
 	log := slog.New(slog.DiscardHandler)
 	dsn := pgtest.NewDSN(t)
@@ -263,28 +277,6 @@ func TestReconcileIndexIsBuiltBesideWritesAndRebuiltWhenInvalid(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	valid := func() (ok bool, definition string) {
-		t.Helper()
-		if err := pool.QueryRow(ctx, `SELECT indisvalid, pg_get_indexdef(indexrelid) FROM pg_index
-			WHERE indexrelid = 'orders_reconcile_due'::regclass`).Scan(&ok, &definition); err != nil {
-			t.Fatal(err)
-		}
-		return ok, definition
-	}
-	// A concurrent build that fails leaves its index invalid, as one that is
-	// interrupted does: here a unique index over two equal rows.
-	for range 2 {
-		if _, err := insertPendingOrder(ctx, pool); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := pool.Exec(ctx, `CREATE UNIQUE INDEX CONCURRENTLY orders_reconcile_due ON orders (status)`); err == nil {
-		t.Fatal("the unique index was built over equal rows")
-	}
-	if ok, _ := valid(); ok {
-		t.Fatal("the failed build left a valid index: the test needs an invalid one")
-	}
-
 	open, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -295,10 +287,10 @@ func TestReconcileIndexIsBuiltBesideWritesAndRebuiltWhenInvalid(t *testing.T) {
 	}
 	migrated := make(chan error, 1)
 	go func() { migrated <- postgres.Migrate(context.Background(), dsn, log, migrations.All...) }()
-	// Wait until the build waits behind the open write.
+	// Wait until the build, not the drop before it, waits behind the open write.
 	for waiting := 0; waiting == 0; {
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE wait_event_type = 'Lock' AND query ILIKE '%INDEX%orders_reconcile_due%'`).Scan(&waiting); err != nil {
+			WHERE wait_event_type = 'Lock' AND query ILIKE '%CREATE INDEX%orders_reconcile_due%' AND query NOT ILIKE '%pg_stat_activity%'`).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -308,7 +300,7 @@ func TestReconcileIndexIsBuiltBesideWritesAndRebuiltWhenInvalid(t *testing.T) {
 		}
 	}
 	if _, err := insertPendingOrder(ctx, pool); err != nil {
-		t.Errorf("an order stored during the upgrade failed: %v", err)
+		t.Errorf("an order stored during the build failed: %v", err)
 	}
 	if err := open.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -316,7 +308,42 @@ func TestReconcileIndexIsBuiltBesideWritesAndRebuiltWhenInvalid(t *testing.T) {
 	if err := <-migrated; err != nil {
 		t.Fatal(err)
 	}
-	if ok, definition := valid(); !ok || !strings.Contains(definition, "(reconcile_at) WHERE (status = 'pending_payment'::text)") {
+	if ok, definition := orderIndex(ctx, t, pool); !ok || !strings.Contains(definition, dueIndex) {
+		t.Errorf("index valid %t, %s; want a valid index of the orders due", ok, definition)
+	}
+}
+
+// An interrupted build leaves the index invalid, with the migration
+// unrecorded; run again, the migration replaces it.
+func TestReconcileIndexIsRebuiltWhenLeftInvalid(t *testing.T) {
+	ctx := t.Context()
+	log := slog.New(slog.DiscardHandler)
+	dsn := pgtest.NewDSN(t)
+	if err := postgres.Migrate(ctx, dsn, log, idempotency.Migration, upTo(t, createOrders, reconcileOrders)); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := postgres.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	// A concurrent build that fails leaves its index invalid, as one that is
+	// interrupted does: here a unique index over two equal rows.
+	for range 2 {
+		if _, err := insertPendingOrder(ctx, pool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `CREATE UNIQUE INDEX CONCURRENTLY orders_reconcile_due ON orders (status)`); err == nil {
+		t.Fatal("the unique index was built over equal rows")
+	}
+	if ok, _ := orderIndex(ctx, t, pool); ok {
+		t.Fatal("the failed build left a valid index: the test needs an invalid one")
+	}
+	if err := postgres.Migrate(ctx, dsn, log, migrations.All...); err != nil {
+		t.Fatal(err)
+	}
+	if ok, definition := orderIndex(ctx, t, pool); !ok || !strings.Contains(definition, dueIndex) {
 		t.Errorf("index valid %t, %s; want a valid index of the orders due", ok, definition)
 	}
 }
