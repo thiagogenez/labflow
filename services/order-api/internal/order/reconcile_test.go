@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -757,6 +758,176 @@ func TestReconcilerGivesUp(t *testing.T) {
 		}
 		if got := reconciled("pending") - pending; got != 1 {
 			t.Errorf("pending counted %v times, want 1", got)
+		}
+	})
+}
+
+// forget drops the stored answer of a checkout, as when its 24 hours have
+// passed, so a retry with the same key reaches the handler again.
+func (a *testAPI) forget(t *testing.T, key string) {
+	t.Helper()
+	if _, err := a.pool.Exec(context.Background(), `DELETE FROM idempotency_keys WHERE key = $1`, key); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReconcilerSettlesEachOrderOnce(t *testing.T) {
+	t.Run("REC-18 two replicas reconciling the same orders give each one status change and one event", func(t *testing.T) {
+		a := newAPI(t)
+		const orders = 24
+		ids := make([]string, orders)
+		for i := range ids {
+			ids[i] = pendingOrder(t, a)
+		}
+		a.pay.reading(payment("succeeded", orderTotal))
+		// A second replica: its own service and store on the same database.
+		log := slog.New(slog.DiscardHandler)
+		replica := NewService(NewStore(a.pool), a.svc.payments, a.svc.quotes, a.svc.rates, 15*time.Minute, log)
+		replica.now = a.clock.now
+		a.at(t, ids[orders-1], 15*time.Second)
+		var wg sync.WaitGroup
+		worked := make([]int, 2)
+		for i, svc := range []*Service{a.svc, replica} {
+			wg.Go(func() { worked[i] = svc.Reconcile(t.Context()) })
+		}
+		wg.Wait()
+		if worked[0]+worked[1] != orders || len(a.pay.readCalls()) != orders {
+			t.Fatalf("the replicas worked on %d and %d orders with %d reads; want %d orders in all, each read once", worked[0], worked[1], len(a.pay.readCalls()), orders)
+		}
+		for _, id := range ids {
+			if got, events := a.status(t, id), a.count(t, `SELECT count(*) FROM outbox WHERE aggregateid = $1`, id); got != StatusPaid || events != 1 {
+				t.Errorf("order %s is %s with %d events, want paid with 1", id, got, events)
+			}
+		}
+	})
+
+	// race runs a checkout retry and the reconciler on the same pending
+	// orders at once, and returns each order's events by type.
+	race := func(t *testing.T, a *testAPI, respond func(payRequest) (int, string), read func(string) (int, string)) map[string]map[string]int {
+		const orders = 12
+		keys := make([]string, orders)
+		ids := make([]string, orders)
+		a.pay.answer(pendingAtProvider)
+		for i := range keys {
+			keys[i] = uuid.NewString()
+			w, out := a.do(t, http.MethodPost, "/v1/orders", keys[i], "", checkoutBody(nil))
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("checkout answered %d %v", w.Code, out)
+			}
+			ids[i] = out["order_id"].(string)
+			a.forget(t, keys[i])
+		}
+		a.pay.answer(respond)
+		a.pay.reading(read)
+		a.at(t, ids[orders-1], 15*time.Second)
+		var wg sync.WaitGroup
+		wg.Go(func() { a.svc.Reconcile(t.Context()) })
+		for _, key := range keys {
+			wg.Go(func() { a.do(t, http.MethodPost, "/v1/orders", key, "", checkoutBody(nil)) })
+		}
+		wg.Wait()
+		events := map[string]map[string]int{}
+		for _, id := range ids {
+			events[id] = map[string]int{
+				TypeOrderPlaced:             len(a.events(t, id, TypeOrderPlaced)),
+				TypeOrderPaymentFailed:      len(a.events(t, id, TypeOrderPaymentFailed)),
+				"status " + a.status(t, id): 1,
+			}
+		}
+		return events
+	}
+
+	t.Run("REC-19 a checkout retry and the reconciler paying the same order write one order.placed", func(t *testing.T) {
+		a := newAPI(t)
+		for id, got := range race(t, a, paid, payment("succeeded", orderTotal)) {
+			if got["status "+StatusPaid] != 1 || got[TypeOrderPlaced] != 1 || got[TypeOrderPaymentFailed] != 0 {
+				t.Errorf("order %s: %v; want paid with one order.placed and no payment_failed", id, got)
+			}
+		}
+	})
+
+	t.Run("REC-19 a checkout retry and the reconciler failing the same order write at most one payment_failed", func(t *testing.T) {
+		a := newAPI(t)
+		for id, got := range race(t, a, declined, failedPayment) {
+			if got["status "+StatusPaymentFailed] != 1 || got[TypeOrderPaymentFailed] > 1 || got[TypeOrderPlaced] != 0 {
+				t.Errorf("order %s: %v; want payment_failed with at most one payment_failed and no order.placed", id, got)
+			}
+		}
+	})
+
+	t.Run("REC-20 a settled order gets no second event, whatever payment-api says later", func(t *testing.T) {
+		a := newAPI(t)
+		paidID, failedID := pendingOrder(t, a), pendingOrder(t, a)
+		a.pay.reading(func(id string) (int, string) {
+			if id == paidID {
+				return payment("succeeded", orderTotal)(id)
+			}
+			return cancelledPayment(id)
+		})
+		a.at(t, failedID, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		// payment-api now says the opposite about both.
+		a.pay.reading(func(id string) (int, string) {
+			if id == paidID {
+				return failedPayment(id)
+			}
+			return payment("succeeded", orderTotal)(id)
+		})
+		reads := len(a.pay.readCalls())
+		for _, age := range []time.Duration{time.Minute, 15 * time.Minute, time.Hour} {
+			a.at(t, failedID, age)
+			a.svc.Reconcile(t.Context())
+		}
+		if len(a.pay.readCalls()) != reads || len(a.pay.cancelCalls()) != 0 {
+			t.Errorf("settled orders were reconciled again: %d reads and %d cancellations more", len(a.pay.readCalls())-reads, len(a.pay.cancelCalls()))
+		}
+		for id, want := range map[string]string{paidID: TypeOrderPlaced, failedID: TypeOrderPaymentFailed} {
+			if total, own := a.count(t, `SELECT count(*) FROM outbox WHERE aggregateid = $1`, id), len(a.events(t, id, want)); total != 1 || own != 1 {
+				t.Errorf("order %s has %d events, %d of them %s; want that one only", id, total, own, want)
+			}
+		}
+	})
+
+	t.Run("REC-23 after shutdown begins the reconciler starts nothing and returns once the call in progress has ended", func(t *testing.T) {
+		a := newAPI(t)
+		inProgress, later := pendingOrder(t, a), pendingOrder(t, a)
+		a.exec(t, `UPDATE orders SET reconcile_at = reconcile_at + interval '1 hour' WHERE id = '`+later+`'`)
+		reading, release := make(chan struct{}), make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+		a.pay.reading(func(id string) (int, string) {
+			close(reading)
+			<-release
+			return payment("succeeded", orderTotal)(id)
+		})
+		a.at(t, inProgress, 15*time.Second)
+		ctx, shutDown := context.WithCancel(t.Context())
+		returned := make(chan struct{})
+		go func() { a.svc.RunReconciler(ctx, 5*time.Millisecond); close(returned) }()
+		<-reading
+		shutDown()
+		a.at(t, later, 2*time.Hour) // the other order is due now
+		select {
+		case <-returned:
+			t.Fatal("the reconciler returned while a reconciliation was in progress")
+		case <-time.After(100 * time.Millisecond): // twenty poll intervals
+		}
+		close(release)
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the reconciler did not return after its call ended")
+		}
+		if got := a.status(t, inProgress); got != StatusPaid {
+			t.Errorf("the order in progress is %s, want it settled as paid", got)
+		}
+		if reads, got := a.pay.readCalls(), a.status(t, later); len(reads) != 1 || got != StatusPendingPayment {
+			t.Errorf("after shutdown began: %d reads, the other order is %s; want 1 read and pending_payment", len(reads), got)
 		}
 	})
 }
