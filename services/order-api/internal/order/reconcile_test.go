@@ -739,6 +739,23 @@ func TestReconcilerGivesUp(t *testing.T) {
 		}
 	})
 
+	t.Run("REC-16 a claim too close to the give-up time to do anything reads nothing and leaves the cancellation due", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.reading(payment("succeeded", orderTotal))
+		pending, unknown := reconciled("pending"), reconciled("unknown")
+		a.at(t, id, 15*time.Minute-50*time.Millisecond) // a lease of 50 ms
+		if n := a.svc.Reconcile(t.Context()); n != 1 {
+			t.Fatalf("%d orders claimed, want 1", n)
+		}
+		if reads, got := a.pay.readCalls(), a.status(t, id); len(reads) != 0 || got != StatusPendingPayment || a.dueAt(t, id) != 15*time.Minute {
+			t.Fatalf("%d reads, order %s, next due at %v; want no read, pending_payment, due at the give-up time", len(reads), got, a.dueAt(t, id))
+		}
+		if p, u := reconciled("pending")-pending, reconciled("unknown")-unknown; p != 1 || u != 0 {
+			t.Errorf("pending counted %v times and unknown %v, want 1 and 0", p, u)
+		}
+	})
+
 	t.Run("REC-16 the time a claim spends loading the order counts against its lease", func(t *testing.T) {
 		a := newAPI(t)
 		id := pendingOrder(t, a)

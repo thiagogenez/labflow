@@ -28,6 +28,10 @@ const (
 	// cancellations run late by the backlog, which the oldest-age gauge
 	// shows, and payment-api meets no burst when it comes back.
 	reconcileWorkers = 4
+	// reconcileMinLease is the shortest lease worth working under. A claim
+	// that lands closer than this to the give-up time does nothing: the next
+	// one, at the give-up time, asks for the cancellation.
+	reconcileMinLease = 100 * time.Millisecond
 	// reconcileTimeout bounds one reconciliation, from its claim on: two
 	// calls to payment-api and the writes. A lease shorter than this, as the
 	// last one before the give-up time can be, bounds it instead.
@@ -101,6 +105,10 @@ func (s *Service) reconcileNext(ctx context.Context) bool {
 			s.log.WarnContext(ctx, "claim of a pending order failed", "error", err)
 		}
 		return false
+	}
+	if lease < reconcileMinLease {
+		reconciliations.WithLabelValues(outcomePending).Inc()
+		return true
 	}
 	work, cancel := context.WithDeadline(context.WithoutCancel(ctx), started.Add(min(lease, reconcileTimeout)))
 	defer cancel()

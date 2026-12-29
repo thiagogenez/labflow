@@ -69,6 +69,11 @@ type Service struct {
 // NewService wires the store, the payment-api and shipping-api clients, the
 // flat rates and the reconciler's give-up time.
 func NewService(store *Store, payments *Payments, quotes *ShippingQuotes, rates FlatRates, giveUpAfter time.Duration, log *slog.Logger) *Service {
+	// Every outcome is exported as 0 before it first happens, so an alert on
+	// its increase sees the first one too.
+	for _, outcome := range []string{outcomePaid, outcomeFailed, outcomePending, outcomeMismatch, outcomeUnknown} {
+		reconciliations.WithLabelValues(outcome)
+	}
 	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, giveUpAfter: giveUpAfter, log: log, now: time.Now}
 }
 
@@ -116,6 +121,7 @@ func (s *Service) Checkout(ctx context.Context, key string, fingerprint []byte, 
 	// reconciler has the payment cancelled, and the order stays pending
 	// until payment-api answers that (D51).
 	if s.givenUp(o) {
+		s.log.InfoContext(ctx, "checkout repeated at or past the give-up time; no charge sent, the order stays pending for the reconciler", "order_id", o.ID)
 		return o, nil
 	}
 	o, err = s.pay(ctx, o)
