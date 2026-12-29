@@ -9,6 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -466,3 +467,86 @@ def test_an_unexpected_sweep_error_keeps_the_thread_and_reports_unhealthy(
     finally:
         stop.set()
         thread.join(2)
+
+
+FAILED = (
+    Path(__file__).resolve().parents[3]
+    / "contracts/events/examples/labflow.order.payment_failed.v1.json"
+)
+
+
+def failure_event(age=timedelta(seconds=1), **data) -> tuple[str, str, datetime, bytes]:
+    """An order.payment_failed event of a given age with fresh IDs and
+    changes to its data: its ID, its order's, its time and the body."""
+    envelope = json.loads(FAILED.read_bytes())
+    event_id, order_id = str(uuid.uuid4()), str(uuid.uuid4())
+    at = datetime.now(UTC) - age
+    envelope |= {"id": event_id, "subject": order_id, "time": at.isoformat()}
+    envelope["data"] |= {"order_id": order_id} | data
+    return event_id, order_id, at, json.dumps(envelope).encode()
+
+
+def test_payment_failed_email_goes_to_the_customer(w):
+    """MAIL-01: one email to the event's customer, with the first name, the
+    order's total and the link to the order page."""
+    event_id, order_id, _, body = failure_event(
+        customer={"email": "grace@example.com", "first_name": "Grace"}
+    )
+    w.handler()(Delivery(body))
+    [received] = w.inbox.messages()
+    assert [to["Address"] for to in received["To"]] == ["grace@example.com"]
+    assert received["Subject"] == "Your LabFlow order was not placed"
+    text = w.inbox.text(received)
+    assert "Hello Grace," in text and "€181.40" in text
+    assert f"{PAGE}{order_id}#token={token(w.token_key, order_id)}" in text
+    assert w.sends() == [(event_id, "sent", 1, None)]
+
+
+def test_payment_failed_redelivered_sends_no_second_email(w):
+    """MAIL-06: the same event again is skipped as settled."""
+    settled = count(EMAILS_TOTAL, outcome="settled")
+    event_id, _, _, body = failure_event()
+    handler = w.handler()
+    handler(Delivery(body))
+    handler(Delivery(body))
+    assert w.mail.calls == 1 and len(w.inbox.messages()) == 1
+    assert w.sends() == [(event_id, "sent", 1, None)]
+    assert count(EMAILS_TOTAL, outcome="settled") == settled + 1
+
+
+def test_payment_failed_stores_the_contact_for_60_days(w):
+    """MAIL-07: the order's contact, kept until 60 days after the event."""
+    _, order_id, at, body = failure_event(
+        customer={"email": "grace@example.com", "first_name": "Grace"}
+    )
+    w.handler()(Delivery(body))
+    with psycopg.connect(w.conninfo) as conn:
+        contact = conn.execute(
+            "SELECT email, first_name, delete_after FROM contacts WHERE order_id = %s",
+            (order_id,),
+        ).fetchone()
+    assert contact == ("grace@example.com", "Grace", at + timedelta(days=60))
+
+
+def test_payment_failed_skips_an_undeliverable_contact(w):
+    """MAIL-08: no email to a contact the mail server refused for good."""
+    undeliverable = count(EMAILS_TOTAL, outcome="undeliverable")
+    _, order_id, _, body = failure_event()
+    with psycopg.connect(w.conninfo) as conn:
+        conn.execute(
+            "INSERT INTO contacts (order_id, email, first_name, delete_after, undeliverable_at)"
+            " VALUES (%s, 'ada@example.com', 'Ada', now() + interval '60 days', now())",
+            (order_id,),
+        )
+    w.handler()(Delivery(body))
+    assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
+    assert count(EMAILS_TOTAL, outcome="undeliverable") == undeliverable + 1
+
+
+def test_payment_failed_older_than_7_days_is_skipped(w):
+    """MAIL-10: nothing is sent or stored for an event past 7 days, and it
+    is counted as expired."""
+    expired = count(EMAILS_TOTAL, outcome="expired")
+    w.handler()(Delivery(failure_event(age=timedelta(days=7, minutes=1))[3]))
+    assert count(EMAILS_TOTAL, outcome="expired") == expired + 1
+    assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()

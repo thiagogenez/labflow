@@ -22,6 +22,8 @@ const (
 	queue      = "email-worker"
 	deadLetter = "email-worker.dead-letter"
 	placed     = "labflow.order.placed.v1"
+	// paymentFailed is order-api's event for email-worker's failure email.
+	paymentFailed = "labflow.order.payment_failed.v1"
 	// orderQueue takes payment-api's events for order-api.
 	orderQueue         = "order-api"
 	orderDeadLetter    = "order-api.dead-letter"
@@ -65,6 +67,25 @@ func TestPublishRoutesToTheConsumerQueue(t *testing.T) {
 	}
 	if d := rabbitmqtest.Get(t, queue); d.Expiration != "" {
 		t.Errorf("expiration without a TTL = %q", d.Expiration)
+	}
+}
+
+// order-api's events reach email-worker's queue through the bindings of
+// Docker Compose's definitions file, which this broker was loaded with.
+func TestOrderEventsAreBoundToEmailWorker(t *testing.T) {
+	for name, key := range map[string]string{
+		"order.placed is bound to the email-worker queue":                           placed,
+		"EVT-03 labflow.order.payment_failed.v1 is bound to the email-worker queue": paymentFailed,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPublisher(t)
+			if err := p.Publish(t.Context(), []rabbitmq.Message{{ID: "e1", RoutingKey: key, Body: []byte(`{}`)}})[0]; err != nil {
+				t.Fatalf("publish with routing key %s: %v", key, err)
+			}
+			if d := rabbitmqtest.Get(t, queue); d.MessageId != "e1" || d.RoutingKey != key {
+				t.Errorf("the email-worker queue holds %s with key %s, want e1 with %s", d.MessageId, d.RoutingKey, key)
+			}
+		})
 	}
 }
 

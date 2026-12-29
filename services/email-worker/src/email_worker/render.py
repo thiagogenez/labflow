@@ -77,15 +77,64 @@ def order_confirmation(
         "total": _whole(data["totals"]["gross_amount"]),
         "link": link,
     }
+    return _message(event_id, now, data, "order_placed", context)
+
+
+# What the failure email says about the money, by the event's reason. A reason
+# this version does not know gets a sentence that promises nothing.
+_REASONS = {
+    "declined": "Your card was declined, so you have not been charged.",
+    "timed_out": "We could not confirm your payment, so we cancelled the order."
+    " If a charge still appears, we refund it automatically and email you.",
+}
+_UNKNOWN_REASON = "We could not complete your payment."
+
+
+def payment_failed(
+    event_id: str, now: datetime, data: dict[str, Any], link: str
+) -> EmailMessage:
+    """The email for an order.payment_failed event: the order was not
+    placed, and what that means for the customer's money. Raises as
+    order_confirmation does when the data lacks what the email needs."""
+    reason = data.get("reason")
+    context = {
+        "first_name": text(data["customer"]["first_name"]),
+        "reason": (
+            _REASONS.get(reason, _UNKNOWN_REASON)
+            if isinstance(reason, str)
+            else _UNKNOWN_REASON
+        ),
+        "total": _whole(data["gross_amount"]),
+        "link": link,
+    }
+    return _message(event_id, now, data, "payment_failed", context)
+
+
+# Each template's subject line.
+_SUBJECTS = {
+    "order_placed": "Your LabFlow order is confirmed",
+    "payment_failed": "Your LabFlow order was not placed",
+}
+
+
+def _message(
+    event_id: str,
+    now: datetime,
+    data: dict[str, Any],
+    template: str,
+    context: dict[str, Any],
+) -> EmailMessage:
+    """An email to the event's customer, from a template's text and HTML
+    alternatives."""
     message = EmailMessage(policy=SMTP)
     message["From"] = SENDER
     message["To"] = Address(addr_spec=text(data["customer"]["email"]))
-    message["Subject"] = "Your LabFlow order is confirmed"
+    message["Subject"] = _SUBJECTS[template]
     message["Date"] = format_datetime(now)
     # Derived from the event ID, so a resend repeats it (D69).
     message["Message-ID"] = f"<{event_id}@{_DOMAIN}>"
-    message.set_content(_templates.get_template("order_placed.txt").render(context))
+    message.set_content(_templates.get_template(f"{template}.txt").render(context))
     message.add_alternative(
-        _templates.get_template("order_placed.html").render(context), subtype="html"
+        _templates.get_template(f"{template}.html").render(context), subtype="html"
     )
     return message

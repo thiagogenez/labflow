@@ -22,6 +22,12 @@ from email_worker.mail import Mailer, MaybeSent, NotSent, Refused
 from email_worker.store import Busy, Claimed, Settled, Store
 
 ORDER_PLACED = "labflow.order.placed.v1"
+PAYMENT_FAILED = "labflow.order.payment_failed.v1"
+# The email each event type gets. Both carry their customer's contact.
+_EMAILS = {
+    ORDER_PLACED: render.order_confirmation,
+    PAYMENT_FAILED: render.payment_failed,
+}
 # Processing ends 7 days after the event's time (D64).
 MAX_AGE = timedelta(days=7)
 
@@ -98,7 +104,7 @@ class Handler:
             del state["release"]
         if self._record(event.id, state, fields):
             return
-        if event.type != ORDER_PLACED:
+        if event.type not in _EMAILS:
             raise Reject(f"email-worker handles no {event.type}")
         if datetime.now(UTC) - event.time > MAX_AGE:
             EMAILS.labels("expired").inc()
@@ -196,10 +202,10 @@ class Handler:
             email = render.text(data["customer"]["email"])
             first_name = render.text(data["customer"]["first_name"])
             link = self.links.order(order_id)
-            message = render.order_confirmation(event.id, datetime.now(UTC), data, link)
-        except (KeyError, TypeError, ValueError, MessageError) as e:
+            message = _EMAILS[event.type](event.id, datetime.now(UTC), data, link)
+        except (KeyError, TypeError, ValueError, MessageError, AttributeError) as e:
             raise Reject(
-                f"order.placed without what its email needs: {type(e).__name__}"
+                f"{event.type} without what its email needs: {type(e).__name__}"
             ) from None
         return order_id, email, first_name, message
 
