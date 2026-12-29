@@ -169,8 +169,10 @@ func TestWatchChargeCommand(t *testing.T) {
 		!strings.HasPrefix(out.String(), "watching the charge of order "+id+" again") || strings.Count(out.String(), "\n") != 1 {
 		t.Fatalf("printed %q, error %v; want one line", out.String(), err)
 	}
+	// Due by the process's clock, which the command wrote and the resolver
+	// reads: the database's clock may differ.
 	var due bool
-	if err := pool.QueryRow(t.Context(), `SELECT late_check_at <= now() FROM payments WHERE order_id = $1`, id).Scan(&due); err != nil || !due {
+	if err := pool.QueryRow(t.Context(), `SELECT late_check_at <= $2 FROM payments WHERE order_id = $1`, id, time.Now()).Scan(&due); err != nil || !due {
 		t.Fatalf("the charge is not due for a read (%v)", err)
 	}
 	out.Reset()
