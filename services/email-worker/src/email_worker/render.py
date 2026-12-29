@@ -110,10 +110,25 @@ def payment_failed(
     return _message(event_id, now, data, "payment_failed", context)
 
 
+def late_charge_refunded(
+    event_id: str, now: datetime, data: dict[str, Any], link: str
+) -> EmailMessage:
+    """The email for an order.late_charge_refunded event: the bank charged
+    a cancelled order, and the charge was refunded in full. Raises as
+    order_confirmation does when the data lacks what the email needs."""
+    context = {
+        "first_name": text(data["customer"]["first_name"]),
+        "amount": _whole(data["amount"]),
+        "link": link,
+    }
+    return _message(event_id, now, data, "late_charge_refunded", context)
+
+
 # Each template's subject line.
 _SUBJECTS = {
     "order_placed": "Your LabFlow order is confirmed",
     "payment_failed": "Your LabFlow order was not placed",
+    "late_charge_refunded": "We refunded a charge for your LabFlow order",
 }
 
 

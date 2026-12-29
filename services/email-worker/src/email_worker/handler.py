@@ -23,10 +23,12 @@ from email_worker.store import Busy, Claimed, Settled, Store
 
 ORDER_PLACED = "labflow.order.placed.v1"
 PAYMENT_FAILED = "labflow.order.payment_failed.v1"
-# The email each event type gets. Both carry their customer's contact.
+LATE_CHARGE_REFUNDED = "labflow.order.late_charge_refunded.v1"
+# The email each event type gets. Each carries its customer's contact.
 _EMAILS = {
     ORDER_PLACED: render.order_confirmation,
     PAYMENT_FAILED: render.payment_failed,
+    LATE_CHARGE_REFUNDED: render.late_charge_refunded,
 }
 # Processing ends 7 days after the event's time (D64).
 MAX_AGE = timedelta(days=7)

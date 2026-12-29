@@ -1,0 +1,10 @@
+Hello {{ first_name }},
+
+Your bank charged your card for an order we had cancelled. We have refunded the full amount. It can take up to 10 business days to show on your statement.
+
+Amount refunded  {{ amount | euros }}
+
+See the order:
+{{ link }}
+
+LabFlow

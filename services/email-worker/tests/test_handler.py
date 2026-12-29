@@ -475,15 +475,28 @@ FAILED = (
 )
 
 
-def failure_event(age=timedelta(seconds=1), **data) -> tuple[str, str, datetime, bytes]:
-    """An order.payment_failed event of a given age with fresh IDs and
-    changes to its data: its ID, its order's, its time and the body."""
-    envelope = json.loads(FAILED.read_bytes())
+REFUNDED = FAILED.with_name("labflow.order.late_charge_refunded.v1.json")
+
+
+def example_event(example: Path, age: timedelta, data: dict) -> tuple:
+    """An example event of a given age with fresh IDs and changes to its
+    data: its ID, its order's, its time and the body."""
+    envelope = json.loads(example.read_bytes())
     event_id, order_id = str(uuid.uuid4()), str(uuid.uuid4())
     at = datetime.now(UTC) - age
     envelope |= {"id": event_id, "subject": order_id, "time": at.isoformat()}
     envelope["data"] |= {"order_id": order_id} | data
     return event_id, order_id, at, json.dumps(envelope).encode()
+
+
+def failure_event(age=timedelta(seconds=1), **data) -> tuple[str, str, datetime, bytes]:
+    """An order.payment_failed event, as example_event builds it."""
+    return example_event(FAILED, age, data)
+
+
+def refund_event(age=timedelta(seconds=1), **data) -> tuple[str, str, datetime, bytes]:
+    """An order.late_charge_refunded event, as example_event builds it."""
+    return example_event(REFUNDED, age, data)
 
 
 def test_payment_failed_email_goes_to_the_customer(w):
@@ -550,3 +563,103 @@ def test_payment_failed_older_than_7_days_is_skipped(w):
     w.handler()(Delivery(failure_event(age=timedelta(days=7, minutes=1))[3]))
     assert count(EMAILS_TOTAL, outcome="expired") == expired + 1
     assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
+
+
+def test_late_charge_refunded_email_goes_to_the_customer(w):
+    """LCE-03: one email to the event's customer, with the first name, the
+    refunded amount and the link to the order page."""
+    event_id, order_id, _, body = refund_event(
+        customer={"email": "grace@example.com", "first_name": "Grace"}, amount=4250
+    )
+    w.handler()(Delivery(body))
+    [received] = w.inbox.messages()
+    assert [to["Address"] for to in received["To"]] == ["grace@example.com"]
+    text = w.inbox.text(received)
+    assert "Hello Grace," in text and "€42.50" in text
+    assert f"{PAGE}{order_id}#token={token(w.token_key, order_id)}" in text
+    assert w.mail.calls == 1 and w.sends() == [(event_id, "sent", 1, None)]
+
+
+def test_late_charge_refunded_redelivered_sends_no_second_email(w):
+    """LCE-06: the same event again is skipped as settled."""
+    settled = count(EMAILS_TOTAL, outcome="settled")
+    event_id, _, _, body = refund_event()
+    handler = w.handler()
+    handler(Delivery(body))
+    handler(Delivery(body))
+    assert w.mail.calls == 1 and len(w.inbox.messages()) == 1
+    assert w.sends() == [(event_id, "sent", 1, None)]
+    assert count(EMAILS_TOTAL, outcome="settled") == settled + 1
+
+
+def test_late_charge_refunded_skips_an_undeliverable_contact(w):
+    """LCE-07: no email to a contact the mail server refused for good."""
+    undeliverable = count(EMAILS_TOTAL, outcome="undeliverable")
+    _, order_id, _, body = refund_event()
+    with psycopg.connect(w.conninfo) as conn:
+        conn.execute(
+            "INSERT INTO contacts (order_id, email, first_name, delete_after, undeliverable_at)"
+            " VALUES (%s, 'ada@example.com', 'Ada', now() + interval '60 days', now())",
+            (order_id,),
+        )
+    w.handler()(Delivery(body))
+    assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
+    assert count(EMAILS_TOTAL, outcome="undeliverable") == undeliverable + 1
+
+
+def test_late_charge_refunded_older_than_7_days_is_skipped(w):
+    """LCE-08: nothing is sent or stored for an event past 7 days, and it
+    is counted as expired."""
+    expired = count(EMAILS_TOTAL, outcome="expired")
+    w.handler()(Delivery(refund_event(age=timedelta(days=7, minutes=1))[3]))
+    assert count(EMAILS_TOTAL, outcome="expired") == expired + 1
+    assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
+
+
+@pytest.mark.parametrize(
+    "envelope, data",
+    [
+        ({"id": "not-a-uuid"}, {}),
+        ({}, {"order_id": 12345}),
+        ({}, {"order_id": "not-a-uuid"}),
+        ({}, {"customer": {"first_name": "Ada"}}),
+        ({}, {"customer": {"email": "ada@", "first_name": "Ada"}}),
+        (
+            {},
+            {
+                "customer": {
+                    "email": "ada@example.com\r\nBcc: eve@example.com",
+                    "first_name": "Ada",
+                }
+            },
+        ),
+        ({}, {"customer": {"email": "ada@example.com"}}),
+        ({}, {"customer": {"email": "ada@example.com", "first_name": ""}}),
+        (
+            {},
+            {
+                "customer": {
+                    "email": "ada@example.com",
+                    "first_name": "Ada\nBcc: eve@example.com",
+                }
+            },
+        ),
+        ({}, {"amount": None}),
+        ({}, {"amount": "18140"}),
+        ({}, {"amount": 181.4}),
+        ({}, {"amount": True}),
+        ({}, {"amount": -1}),
+    ],
+)
+def test_late_charge_refunded_without_what_its_email_needs_is_rejected(
+    w, envelope, data
+):
+    """LCE-10: an ID that is no UUID, a contact the email cannot be sent to,
+    or an amount that is no whole number goes to the dead-letter queue at
+    once, before the database and the mail server."""
+    body = json.loads(refund_event(**data)[3]) | envelope
+    with pytest.raises(Reject):
+        w.handler()(Delivery(json.dumps(body).encode()))
+    assert w.mail.calls == 0 and not w.sends()
+    with psycopg.connect(w.conninfo) as conn:
+        assert conn.execute("SELECT count(*) FROM contacts").fetchone() == (0,)
