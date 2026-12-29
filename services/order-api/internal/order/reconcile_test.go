@@ -967,3 +967,71 @@ func TestReconcilerSettlesEachOrderOnce(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckoutRetryOfAnOrderPastItsGiveUpTime(t *testing.T) {
+	// retry sends the order's checkout again after its stored answer is
+	// gone, so the request reaches the handler.
+	retry := func(t *testing.T, a *testAPI, key string) (int, map[string]any) {
+		t.Helper()
+		a.forget(t, key)
+		w, out := a.do(t, http.MethodPost, "/v1/orders", key, "", checkoutBody(nil))
+		return w.Code, out
+	}
+	leftPending := func(t *testing.T, a *testAPI) (key, id string) {
+		t.Helper()
+		key = uuid.NewString()
+		a.pay.answer(pendingAtProvider)
+		w, out := a.do(t, http.MethodPost, "/v1/orders", key, "", checkoutBody(nil))
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("checkout answered %d %v", w.Code, out)
+		}
+		return key, out["order_id"].(string)
+	}
+
+	t.Run("REC-25 a checkout retry of an order pending at or past the give-up time sends no charge and answers 202 pending", func(t *testing.T) {
+		a := newAPI(t)
+		key, id := leftPending(t, a)
+		a.pay.answer(paid) // a charge now would succeed
+		a.at(t, id, 15*time.Minute-time.Second)
+		if code, _ := retry(t, a, key); code != http.StatusCreated || len(a.pay.calls()) != 2 {
+			t.Fatalf("one second before the give-up time the retry answered %d after %d charge requests, want 201 after 2", code, len(a.pay.calls()))
+		}
+		key, id = leftPending(t, a)
+		a.pay.answer(paid)
+		for _, age := range []time.Duration{15 * time.Minute, time.Hour} {
+			a.at(t, id, age)
+			code, out := retry(t, a, key)
+			if code != http.StatusAccepted || out["status"] != StatusPendingPayment || len(a.pay.calls()) != 3 {
+				t.Fatalf("at %v the retry answered %d %v after %d charge requests in all; want 202 pending and no new charge", age, code, out["status"], len(a.pay.calls()))
+			}
+		}
+	})
+
+	t.Run("REC-26 a checkout retry of an order that failed without a decline answers 402 payment_not_confirmed, not a decline", func(t *testing.T) {
+		a := newAPI(t)
+		key, id := leftPending(t, a)
+		a.pay.reading(cancelledPayment)
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		code, out := retry(t, a, key)
+		if code != http.StatusPaymentRequired || out["code"] != "payment_not_confirmed" || out["order_id"] != id ||
+			out["detail"] != "the payment was not confirmed in time and the order was cancelled" {
+			t.Fatalf("the retry answered %d %v; want 402 payment_not_confirmed for the order", code, out)
+		}
+		if _, has := out["decline_code"]; has || len(a.pay.calls()) != 1 {
+			t.Errorf("the answer has a decline code (%t) or a charge was sent (%d requests in all)", has, len(a.pay.calls()))
+		}
+	})
+
+	t.Run("REC-26 a checkout retry of an order the provider declined still answers 402 payment_declined with the code", func(t *testing.T) {
+		a := newAPI(t)
+		key, id := leftPending(t, a)
+		a.pay.reading(failedPayment)
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		code, out := retry(t, a, key)
+		if code != http.StatusPaymentRequired || out["code"] != "payment_declined" || out["decline_code"] != "insufficient_funds" || out["order_id"] != id {
+			t.Fatalf("the retry answered %d %v; want 402 payment_declined with insufficient_funds", code, out)
+		}
+	})
+}

@@ -112,6 +112,12 @@ func (s *Service) Checkout(ctx context.Context, key string, fingerprint []byte, 
 	if o.Status != StatusPendingPayment {
 		return o, nil
 	}
+	// At or past the give-up time no charge is sent, from here either: the
+	// reconciler has the payment cancelled, and the order stays pending
+	// until payment-api answers that (D51).
+	if s.givenUp(o) {
+		return o, nil
+	}
 	o, err = s.pay(ctx, o)
 	if err != nil {
 		return Order{}, fmt.Errorf("order %s: %w", o.ID, err)
