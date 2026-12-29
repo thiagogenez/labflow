@@ -29,6 +29,7 @@
   "bindings": [
     { "source": "labflow.events", "vhost": "labflow", "destination": "email-worker", "destination_type": "queue", "routing_key": "labflow.order.placed.v1", "arguments": {} },
     { "source": "labflow.events", "vhost": "labflow", "destination": "email-worker", "destination_type": "queue", "routing_key": "labflow.order.payment_failed.v1", "arguments": {} },
+    { "source": "labflow.events", "vhost": "labflow", "destination": "email-worker", "destination_type": "queue", "routing_key": "labflow.order.late_charge_refunded.v1", "arguments": {} },
     { "source": "labflow.dead-letter", "vhost": "labflow", "destination": "email-worker.dead-letter", "destination_type": "queue", "routing_key": "email-worker", "arguments": {} },
     { "source": "labflow.events", "vhost": "labflow", "destination": "order-api", "destination_type": "queue", "routing_key": "labflow.payment.late_charge_refunded.v1", "arguments": {} },
     { "source": "labflow.dead-letter", "vhost": "labflow", "destination": "order-api.dead-letter", "destination_type": "queue", "routing_key": "order-api", "arguments": {} }

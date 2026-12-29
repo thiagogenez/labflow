@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "labflow.order.late_charge_refunded.v1",
+  "description": "An order that failed for lack of a payment confirmation was charged anyway, and the refund of the full charge is confirmed. order-api relays payment-api's labflow.payment.late_charge_refunded.v1 with the customer's contact, which payment-api does not hold, once it has recorded the refund on the order. The order stays failed. The amount is an integer in minor units of the currency.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "properties": {
+    "type": { "const": "labflow.order.late_charge_refunded.v1" },
+    "source": { "const": "/order-api" },
+    "subject": { "description": "Equal to data.order_id." },
+    "time": { "description": "When order-api recorded the refund on the order, in UTC." },
+    "data": {
+      "type": "object",
+      "required": ["order_id", "customer", "amount", "currency"],
+      "properties": {
+        "order_id": { "$ref": "envelope.schema.json#/$defs/uuid7" },
+        "customer": {
+          "description": "Only the personal data email-worker needs; brokers keep it for at most 7 days. Never add addresses or other personal data.",
+          "type": "object",
+          "required": ["email", "first_name"],
+          "properties": {
+            "email": { "type": "string", "format": "email", "maxLength": 254 },
+            "first_name": {
+              "description": "Customer-supplied text: no control characters (C0, DEL or C1).",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$"
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        "amount": {
+          "description": "The refunded amount, which is the whole late charge. At most 2^53 - 1, the largest integer every JSON parser reads exactly (RFC 7493).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "currency": {
+          "description": "ISO 4217 code. EUR is the only currency; adding one is an incompatible change (a new major type), as in labflow.order.placed.v1.",
+          "const": "EUR"
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

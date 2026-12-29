@@ -35,6 +35,8 @@ _templates.filters["euros"] = euros
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # An order line's quantity, as the event contract bounds it (D60).
 _QUANTITY = range(1, 100)
+# A refunded amount, as its event contract bounds it.
+_REFUND = range(1, 2**53)
 
 
 def text(value: Any) -> str:
@@ -110,10 +112,25 @@ def payment_failed(
     return _message(event_id, now, data, "payment_failed", context)
 
 
+def late_charge_refunded(
+    event_id: str, now: datetime, data: dict[str, Any], link: str
+) -> EmailMessage:
+    """The email for an order.late_charge_refunded event: the bank charged
+    a cancelled order, and the charge was refunded in full. Raises as
+    order_confirmation does when the data lacks what the email needs."""
+    context = {
+        "first_name": text(data["customer"]["first_name"]),
+        "amount": _whole(data["amount"], _REFUND),
+        "link": link,
+    }
+    return _message(event_id, now, data, "late_charge_refunded", context)
+
+
 # Each template's subject line.
 _SUBJECTS = {
     "order_placed": "Your LabFlow order is confirmed",
     "payment_failed": "Your LabFlow order was not placed",
+    "late_charge_refunded": "We refunded a charge for your LabFlow order",
 }
 
 

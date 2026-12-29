@@ -145,3 +145,42 @@ def test_payment_failed_subject():
     assert message["Subject"] == "Your LabFlow order was not placed"
     assert message["From"] == "LabFlow <orders@labflow.example>"
     assert message["Message-ID"] == "<e1@labflow.example>"
+
+
+REFUNDED = FAILED.with_name("labflow.order.late_charge_refunded.v1.json")
+
+
+def refund(**change):
+    """The refund email for the late_charge_refunded example's data, with
+    members replaced."""
+    refunded = json.loads(REFUNDED.read_bytes())["data"] | change
+    return render.late_charge_refunded("e1", NOW, refunded, LINK)
+
+
+def test_late_charge_refunded_says_the_charge_was_refunded():
+    """LCE-05: the sentences, with the amount and the order link."""
+    for part in parts(refund()):
+        assert (
+            "Your bank charged your card for an order we had cancelled."
+            " We have refunded the full amount."
+            " It can take up to 10 business days to show on your statement."
+        ) in part
+        assert "€181.40" in part and LINK in part
+
+
+def test_late_charge_refunded_html_escapes_the_first_name():
+    """LCE-09: a name that is markup shows as text in HTML."""
+    text, html = parts(
+        refund(customer={"email": "ada@example.com", "first_name": "<b>Ada</b>"})
+    )
+    assert "&lt;b&gt;Ada&lt;/b&gt;" in html and "<b>Ada</b>" not in html
+    assert "Hello <b>Ada</b>," in text
+
+
+def test_late_charge_refunded_subject():
+    """LCE-04: the subject, with the other emails' sender and message ID."""
+    message = refund()
+    assert message["Subject"] == "We refunded a charge for your LabFlow order"
+    assert message["From"] == "LabFlow <orders@labflow.example>"
+    assert message["To"] == "ada@example.com"
+    assert message["Message-ID"] == "<e1@labflow.example>"

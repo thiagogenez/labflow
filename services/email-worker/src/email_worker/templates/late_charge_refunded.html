@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<body>
+<p>Hello {{ first_name }},</p>
+<p>Your bank charged your card for an order we had cancelled. We have refunded the full amount. It can take up to 10 business days to show on your statement.</p>
+<table>
+<tr><td><strong>Amount refunded</strong></td><td><strong>{{ amount | euros }}</strong></td></tr>
+</table>
+<p><a href="{{ link }}">See the order</a>.</p>
+<p>LabFlow</p>
+</body>
+</html>
