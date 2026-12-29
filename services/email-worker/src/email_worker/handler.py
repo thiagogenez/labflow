@@ -203,7 +203,7 @@ class Handler:
             first_name = render.text(data["customer"]["first_name"])
             link = self.links.order(order_id)
             message = _EMAILS[event.type](event.id, datetime.now(UTC), data, link)
-        except (KeyError, TypeError, ValueError, MessageError, AttributeError) as e:
+        except (KeyError, TypeError, ValueError, MessageError) as e:
             raise Reject(
                 f"{event.type} without what its email needs: {type(e).__name__}"
             ) from None

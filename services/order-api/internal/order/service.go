@@ -153,16 +153,8 @@ func (s *Service) pay(ctx context.Context, o Order) (Order, error) {
 	checkouts.WithLabelValues(res.Outcome).Inc()
 	switch res.Outcome {
 	case outcomePaid:
-		eventID, payload, err := placedEvent(ctx, o)
-		if err != nil {
+		if err := s.markPaid(ctx, o); err != nil {
 			return o, err
-		}
-		changed, err := s.store.MarkPaid(ctx, o.ID, eventID, payload)
-		if err != nil {
-			return o, err
-		}
-		if changed {
-			s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
 		}
 	case outcomeDeclined:
 		changed, err := s.store.MarkFailed(ctx, o.ID, res.DeclineCode, nil)
@@ -178,6 +170,19 @@ func (s *Service) pay(ctx context.Context, o Order) (Order, error) {
 	}
 	// Read back: a concurrent retry may have settled the order first.
 	return s.store.Get(ctx, o.ID)
+}
+
+// markPaid records a pending order as paid, with its order.placed event.
+func (s *Service) markPaid(ctx context.Context, o Order) error {
+	eventID, payload, err := placedEvent(ctx, o)
+	if err != nil {
+		return err
+	}
+	changed, err := s.store.MarkPaid(ctx, o.ID, eventID, payload)
+	if changed {
+		s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
+	}
+	return err
 }
 
 // Get returns an order.

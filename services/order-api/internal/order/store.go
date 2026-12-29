@@ -199,12 +199,13 @@ func (s *Store) load(ctx context.Context, query, arg string, extra ...any) (Orde
 // reconcileMaxWait.
 func (s *Store) ClaimDue(ctx context.Context, now time.Time, giveUpAfter time.Duration) (Order, bool, error) {
 	var id string
-	// The exponent is bounded, so the count can grow without end.
+	// The exponent is bounded against overflow only, so the count can grow
+	// without end; reconcileMaxWait is the cap.
 	err := s.pool.QueryRow(ctx, `UPDATE orders SET reconciliations = reconciliations + 1,
 			reconcile_at = CASE WHEN created_at + make_interval(secs => $4) <= $1::timestamptz
 				THEN $1::timestamptz + make_interval(secs => $3)
 				ELSE least(
-					$1::timestamptz + make_interval(secs => least($3::float8, $2::float8 * power(2, least(reconciliations + 1, 2)))),
+					$1::timestamptz + make_interval(secs => least($3::float8, $2::float8 * power(2, least(reconciliations + 1, 30)))),
 					greatest(created_at + make_interval(secs => $4), $1::timestamptz + make_interval(secs => $5)))
 				END
 		WHERE id = (

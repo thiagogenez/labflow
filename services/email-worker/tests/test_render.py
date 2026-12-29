@@ -120,7 +120,7 @@ def test_payment_failed_says_the_order_was_not_placed():
             assert "Your order was not placed. You can order again at any time." in part
 
 
-@pytest.mark.parametrize("reason", ["something_new", "", None, 7])
+@pytest.mark.parametrize("reason", ["something_new", "", None, 7, [], {}])
 def test_payment_failed_with_an_unknown_reason_promises_nothing(reason):
     """MAIL-05: a reason this version does not know gets the neutral
     sentence, and neither of the two that say what happened to the money."""

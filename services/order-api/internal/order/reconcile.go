@@ -22,10 +22,17 @@ const (
 	// most reconcileMaxWait apart (D51).
 	reconcileFirstWait = 15 * time.Second
 	reconcileMaxWait   = time.Minute
-	// reconcileWorkers reconcile orders in parallel; each claims one at a time.
+	// reconcileWorkers reconcile orders in parallel; each claims one at a
+	// time. They are the brake as well: while payment-api hangs, 4 workers
+	// waiting 5 seconds each get through 48 orders a minute, so reads and
+	// cancellations run late by the backlog, which the oldest-age gauge
+	// shows, and payment-api meets no burst when it comes back.
 	reconcileWorkers = 4
 	// reconcileTimeout bounds one reconciliation: two calls to payment-api
-	// and the writes. It ends before the shortest lease a claim gives.
+	// and the writes. The shortest lease a claim gives is as long, so under a
+	// slow database a reconciliation can outlast its lease; the second one
+	// then repeats calls that payment-api answers alike, and the status guard
+	// lets only one of them settle the order.
 	reconcileTimeout = 15 * time.Second
 )
 
@@ -129,17 +136,7 @@ func (s *Service) settle(ctx context.Context, o Order) (string, error) {
 	}
 	switch res.Outcome {
 	case outcomePaid:
-		eventID, payload, err := placedEvent(ctx, o)
-		if err != nil {
-			return "", err
-		}
-		changed, err := s.store.MarkPaid(ctx, o.ID, eventID, payload)
-		if err != nil {
-			return "", err
-		}
-		if changed {
-			s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
-		}
+		return outcomePaid, s.markPaid(ctx, o)
 	case outcomeDeclined:
 		return outcomeFailed, s.fail(ctx, o, res.DeclineCode, reasonDeclined)
 	case outcomeCancelled:

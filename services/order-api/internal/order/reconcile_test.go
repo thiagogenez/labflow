@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -49,6 +50,25 @@ func (a *testAPI) at(t *testing.T, orderID string, age time.Duration) {
 	a.clock.set(created.Add(age))
 }
 
+// reconcileInOneTransaction reconciles the order at the age first with no
+// outbox to write its event to, which must leave it pending, since the
+// status and the event are one transaction; then at the age retry with the
+// outbox back, which is what the caller checks.
+func (a *testAPI) reconcileInOneTransaction(t *testing.T, orderID string, first, retry time.Duration) {
+	t.Helper()
+	a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+	a.at(t, orderID, first)
+	a.svc.Reconcile(t.Context())
+	if got := a.status(t, orderID); got != StatusPendingPayment {
+		t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
+	}
+	a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+	a.at(t, orderID, retry)
+	if n := a.svc.Reconcile(t.Context()); n != 1 {
+		t.Fatalf("with the outbox back: %d orders reconciled, want 1", n)
+	}
+}
+
 func (a *testAPI) status(t *testing.T, orderID string) string {
 	t.Helper()
 	var status string
@@ -65,14 +85,9 @@ func (a *testAPI) events(t *testing.T, orderID, typ string) [][]byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	var payloads [][]byte
-	for rows.Next() {
-		var p []byte
-		if err := rows.Scan(&p); err != nil {
-			t.Fatal(err)
-		}
-		payloads = append(payloads, p)
+	payloads, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		t.Fatal(err)
 	}
 	return payloads
 }
@@ -119,18 +134,7 @@ func TestReconcilerSettlesAPendingOrder(t *testing.T) {
 		a := newAPI(t)
 		id := pendingOrder(t, a)
 		a.pay.reading(payment("succeeded", orderTotal))
-		// With no outbox to write the event to, the order must not become paid.
-		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
-		a.at(t, id, 15*time.Second)
-		a.svc.Reconcile(t.Context())
-		if got := a.status(t, id); got != StatusPendingPayment {
-			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
-		}
-		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
-		a.at(t, id, 45*time.Second)
-		if n := a.svc.Reconcile(t.Context()); n != 1 {
-			t.Fatalf("%d orders reconciled, want 1", n)
-		}
+		a.reconcileInOneTransaction(t, id, 15*time.Second, 45*time.Second)
 		placed := a.events(t, id, TypeOrderPlaced)
 		if got := a.status(t, id); got != StatusPaid || len(placed) != 1 {
 			t.Fatalf("the order is %s with %d order.placed events, want paid with 1", got, len(placed))
@@ -284,23 +288,11 @@ func TestReconcilerIsCountedAndPendingOrdersAreSeen(t *testing.T) {
 				t.Errorf("%s counted %v times, want 0", outcome, got)
 			}
 		}
-		// The only label is the outcome: an order ID would make one series per order.
-		metrics, err := prometheus.DefaultGatherer.Gather()
-		if err != nil {
-			t.Fatal(err)
+		// The only label is the outcome: an order ID would make one series
+		// per order. A counter with more labels refuses a lookup by this one.
+		if _, err := reconciliations.GetMetricWith(prometheus.Labels{"outcome": "paid"}); err != nil {
+			t.Errorf("order_payment_reconciliations_total has labels beside outcome: %v", err)
 		}
-		for _, family := range metrics {
-			if family.GetName() != "order_payment_reconciliations_total" {
-				continue
-			}
-			for _, m := range family.GetMetric() {
-				if labels := m.GetLabel(); len(labels) != 1 || labels[0].GetName() != "outcome" {
-					t.Errorf("labels %v, want only outcome", labels)
-				}
-			}
-			return
-		}
-		t.Error("order_payment_reconciliations_total is not exported")
 	})
 
 	t.Run("OBS-02 the pending gauges show an order however long it has been reconciled", func(t *testing.T) {
@@ -390,16 +382,7 @@ func TestReconcilerFailsAnOrder(t *testing.T) {
 			a := newAPI(t)
 			id := pendingOrder(t, a)
 			a.pay.reading(tt.read)
-			// With no outbox to write the event to, the order must not fail.
-			a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
-			a.at(t, id, 15*time.Second)
-			a.svc.Reconcile(t.Context())
-			if got := a.status(t, id); got != StatusPendingPayment {
-				t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
-			}
-			a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
-			a.at(t, id, 45*time.Second)
-			a.svc.Reconcile(t.Context())
+			a.reconcileInOneTransaction(t, id, 15*time.Second, 45*time.Second)
 			failed := a.events(t, id, TypeOrderPaymentFailed)
 			if got := a.status(t, id); got != StatusPaymentFailed || len(failed) != 1 || len(a.events(t, id, TypeOrderPlaced)) != 0 {
 				t.Fatalf("the order is %s with %d payment_failed and %d order.placed events; want payment_failed with 1 and 0",
@@ -526,15 +509,7 @@ func TestReconcilerSendsTheChargeAgain(t *testing.T) {
 		a := newAPI(t)
 		id := pendingOrder(t, a)
 		a.pay.answer(paid)
-		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
-		a.at(t, id, 15*time.Second)
-		a.svc.Reconcile(t.Context())
-		if got := a.status(t, id); got != StatusPendingPayment {
-			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
-		}
-		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
-		a.at(t, id, 45*time.Second)
-		a.svc.Reconcile(t.Context())
+		a.reconcileInOneTransaction(t, id, 15*time.Second, 45*time.Second)
 		placed := a.events(t, id, TypeOrderPlaced)
 		if got := a.status(t, id); got != StatusPaid || len(placed) != 1 {
 			t.Fatalf("the order is %s with %d order.placed events, want paid with 1", got, len(placed))
@@ -548,15 +523,7 @@ func TestReconcilerSendsTheChargeAgain(t *testing.T) {
 		a := newAPI(t)
 		id := pendingOrder(t, a)
 		a.pay.answer(declined)
-		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
-		a.at(t, id, 15*time.Second)
-		a.svc.Reconcile(t.Context())
-		if got := a.status(t, id); got != StatusPendingPayment {
-			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
-		}
-		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
-		a.at(t, id, 45*time.Second)
-		a.svc.Reconcile(t.Context())
+		a.reconcileInOneTransaction(t, id, 15*time.Second, 45*time.Second)
 		failed := a.events(t, id, TypeOrderPaymentFailed)
 		if got := a.status(t, id); got != StatusPaymentFailed || len(failed) != 1 {
 			t.Fatalf("the order is %s with %d payment_failed events, want payment_failed with 1", got, len(failed))
@@ -648,15 +615,7 @@ func TestReconcilerGivesUp(t *testing.T) {
 
 	t.Run("REC-12 a cancelled answer fails the order and writes one payment_failed event, reason timed_out, in the same transaction", func(t *testing.T) {
 		a, id := givenUp(t, cancelledPayment)
-		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
-		a.at(t, id, 15*time.Minute)
-		a.svc.Reconcile(t.Context())
-		if got := a.status(t, id); got != StatusPendingPayment {
-			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
-		}
-		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
-		a.at(t, id, 16*time.Minute)
-		a.svc.Reconcile(t.Context())
+		a.reconcileInOneTransaction(t, id, 15*time.Minute, 16*time.Minute)
 		failed := a.events(t, id, TypeOrderPaymentFailed)
 		if got := a.status(t, id); got != StatusPaymentFailed || len(failed) != 1 {
 			t.Fatalf("the order is %s with %d payment_failed events, want payment_failed with 1", got, len(failed))
@@ -668,15 +627,7 @@ func TestReconcilerGivesUp(t *testing.T) {
 
 	t.Run("REC-13 a succeeded answer that matches the order marks it paid and writes one order.placed in the same transaction", func(t *testing.T) {
 		a, id := givenUp(t, payment("succeeded", orderTotal))
-		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
-		a.at(t, id, 15*time.Minute)
-		a.svc.Reconcile(t.Context())
-		if got := a.status(t, id); got != StatusPendingPayment {
-			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
-		}
-		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
-		a.at(t, id, 16*time.Minute)
-		a.svc.Reconcile(t.Context())
+		a.reconcileInOneTransaction(t, id, 15*time.Minute, 16*time.Minute)
 		placed := a.events(t, id, TypeOrderPlaced)
 		if got := a.status(t, id); got != StatusPaid || len(placed) != 1 || len(a.events(t, id, TypeOrderPaymentFailed)) != 0 {
 			t.Fatalf("the order is %s with %d order.placed events, want paid with 1 and no payment_failed", got, len(placed))
@@ -688,15 +639,7 @@ func TestReconcilerGivesUp(t *testing.T) {
 
 	t.Run("REC-14 a failed answer fails the order with the decline code and writes one payment_failed event, reason declined, in the same transaction", func(t *testing.T) {
 		a, id := givenUp(t, failedPayment)
-		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
-		a.at(t, id, 15*time.Minute)
-		a.svc.Reconcile(t.Context())
-		if got := a.status(t, id); got != StatusPendingPayment {
-			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
-		}
-		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
-		a.at(t, id, 16*time.Minute)
-		a.svc.Reconcile(t.Context())
+		a.reconcileInOneTransaction(t, id, 15*time.Minute, 16*time.Minute)
 		failed := a.events(t, id, TypeOrderPaymentFailed)
 		if got := a.status(t, id); got != StatusPaymentFailed || len(failed) != 1 {
 			t.Fatalf("the order is %s with %d payment_failed events, want payment_failed with 1", got, len(failed))

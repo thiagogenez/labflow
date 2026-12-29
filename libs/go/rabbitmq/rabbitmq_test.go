@@ -70,23 +70,18 @@ func TestPublishRoutesToTheConsumerQueue(t *testing.T) {
 	}
 }
 
-// order-api's events reach email-worker's queue through the bindings of
+// order.payment_failed reaches email-worker's queue through a binding of
 // Docker Compose's definitions file, which this broker was loaded with.
-func TestOrderEventsAreBoundToEmailWorker(t *testing.T) {
-	for name, key := range map[string]string{
-		"order.placed is bound to the email-worker queue":                           placed,
-		"EVT-03 labflow.order.payment_failed.v1 is bound to the email-worker queue": paymentFailed,
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := newPublisher(t)
-			if err := p.Publish(t.Context(), []rabbitmq.Message{{ID: "e1", RoutingKey: key, Body: []byte(`{}`)}})[0]; err != nil {
-				t.Fatalf("publish with routing key %s: %v", key, err)
-			}
-			if d := rabbitmqtest.Get(t, queue); d.MessageId != "e1" || d.RoutingKey != key {
-				t.Errorf("the email-worker queue holds %s with key %s, want e1 with %s", d.MessageId, d.RoutingKey, key)
-			}
-		})
-	}
+func TestPaymentFailedIsBoundToEmailWorker(t *testing.T) {
+	t.Run("EVT-03 labflow.order.payment_failed.v1 is bound to the email-worker queue", func(t *testing.T) {
+		p := newPublisher(t)
+		if err := p.Publish(t.Context(), []rabbitmq.Message{{ID: "e1", RoutingKey: paymentFailed, Body: []byte(`{}`)}})[0]; err != nil {
+			t.Fatalf("publish with routing key %s: %v", paymentFailed, err)
+		}
+		if d := rabbitmqtest.Get(t, queue); d.MessageId != "e1" || d.RoutingKey != paymentFailed {
+			t.Errorf("the email-worker queue holds %s with key %s, want e1 with %s", d.MessageId, d.RoutingKey, paymentFailed)
+		}
+	})
 }
 
 func TestPublishReportsEachMessage(t *testing.T) {

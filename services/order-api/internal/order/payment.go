@@ -93,21 +93,14 @@ func (p *Payments) Pay(ctx context.Context, o Order) (paymentResult, error) {
 // Get reads the order's payment as payment-api holds it now. A repeated
 // charge request would get the stored answer of the first instead (D51).
 func (p *Payments) Get(ctx context.Context, o Order) (paymentResult, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base.JoinPath("/v1/payments", o.ID).String(), nil)
-	if err != nil {
-		return paymentResult{}, err
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return paymentResult{}, fmt.Errorf("%w: %w", errUnknownOutcome, err)
-	}
-	defer func() { _ = resp.Body.Close() }() // a failed close of a read body loses nothing
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	status, raw, err := p.exchange(ctx, http.MethodGet, p.base.JoinPath("/v1/payments", o.ID).String(), nil, "")
 	switch {
-	case resp.StatusCode == http.StatusNotFound:
+	case err != nil:
+		return paymentResult{}, err
+	case status == http.StatusNotFound:
 		return paymentResult{Outcome: outcomeNoRecord}, nil
-	case err != nil || len(raw) > maxResponseBytes || resp.StatusCode != http.StatusOK:
-		return paymentResult{}, fmt.Errorf("%w: payment-api answered the read with %d", errUnknownOutcome, resp.StatusCode)
+	case status != http.StatusOK:
+		return paymentResult{}, fmt.Errorf("%w: payment-api answered the read with %d", errUnknownOutcome, status)
 	}
 	return parsePayment(o, raw), nil
 }
@@ -118,25 +111,42 @@ func (p *Payments) Get(ctx context.Context, o Order) (paymentResult, error) {
 // has no payment for, payment-api records a cancelled one, which is never
 // charged afterwards (D51).
 func (p *Payments) Cancel(ctx context.Context, o Order) (paymentResult, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base.JoinPath("/v1/payments", o.ID, "cancel").String(), nil)
-	if err != nil {
+	status, raw, err := p.exchange(ctx, http.MethodPost, p.base.JoinPath("/v1/payments", o.ID, "cancel").String(), nil, "")
+	switch {
+	case err != nil:
 		return paymentResult{}, err
+	case status == http.StatusAccepted:
+		return paymentResult{Outcome: outcomePending}, nil
+	case status != http.StatusOK:
+		return paymentResult{}, fmt.Errorf("%w: payment-api answered the cancellation with %d", errUnknownOutcome, status)
+	}
+	return parsePayment(o, raw), nil
+}
+
+// exchange sends one request to payment-api, with the idempotency key if
+// one is given, and returns the answer's status and bounded body. No answer,
+// or one that cannot be read whole, leaves the outcome unknown.
+func (p *Payments) exchange(ctx context.Context, method, target string, body []byte, key string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if key != "" {
+		req.Header.Set(idempotency.Header, idempotency.Quote(key))
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return paymentResult{}, fmt.Errorf("%w: %w", errUnknownOutcome, err)
+		return 0, nil, fmt.Errorf("%w: %w", errUnknownOutcome, err)
 	}
 	defer func() { _ = resp.Body.Close() }() // a failed close of a read body loses nothing
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	switch {
-	case err != nil || len(raw) > maxResponseBytes:
-		return paymentResult{}, fmt.Errorf("%w: unreadable %d answer to the cancellation", errUnknownOutcome, resp.StatusCode)
-	case resp.StatusCode == http.StatusAccepted:
-		return paymentResult{Outcome: outcomePending}, nil
-	case resp.StatusCode != http.StatusOK:
-		return paymentResult{}, fmt.Errorf("%w: payment-api answered the cancellation with %d", errUnknownOutcome, resp.StatusCode)
+	if err != nil || len(raw) > maxResponseBytes {
+		return 0, nil, fmt.Errorf("%w: unreadable %d response", errUnknownOutcome, resp.StatusCode)
 	}
-	return parsePayment(o, raw), nil
+	return resp.StatusCode, raw, nil
 }
 
 // parsePayment judges a payment as payment-api renders it against the order:
@@ -175,20 +185,9 @@ func parsePayment(o Order, raw []byte) paymentResult {
 func (p *Payments) pay(ctx context.Context, o Order) (paymentResult, error) {
 	gross := o.Priced.Totals.Gross
 	body, _ := json.Marshal(map[string]any{"order_id": o.ID, "token": o.PaymentToken, "amount": gross, "currency": currency}) // cannot fail: plain data
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base.JoinPath("/v1/payments").String(), bytes.NewReader(body))
+	status, raw, err := p.exchange(ctx, http.MethodPost, p.base.JoinPath("/v1/payments").String(), body, o.ID)
 	if err != nil {
 		return paymentResult{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(idempotency.Header, idempotency.Quote(o.ID))
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return paymentResult{}, fmt.Errorf("%w: %w", errUnknownOutcome, err)
-	}
-	defer func() { _ = resp.Body.Close() }() // a failed close of a read body loses nothing
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil || len(raw) > maxResponseBytes {
-		return paymentResult{}, fmt.Errorf("%w: unreadable %d response", errUnknownOutcome, resp.StatusCode)
 	}
 	// An answer about another order or amount settles nothing.
 	var answer struct {
@@ -203,21 +202,21 @@ func (p *Payments) pay(ctx context.Context, o Order) (paymentResult, error) {
 		answer.OrderID = ""
 	}
 	switch {
-	case resp.StatusCode == http.StatusCreated && answer.OrderID == o.ID && answer.Amount == gross &&
+	case status == http.StatusCreated && answer.OrderID == o.ID && answer.Amount == gross &&
 		answer.Currency == currency && answer.Status == "succeeded":
 		return paymentResult{Outcome: outcomePaid}, nil
-	case resp.StatusCode == http.StatusPaymentRequired && answer.OrderID == o.ID &&
+	case status == http.StatusPaymentRequired && answer.OrderID == o.ID &&
 		answer.Code == "payment_declined" && declineCode.MatchString(answer.DeclineCode):
 		return paymentResult{Outcome: outcomeDeclined, DeclineCode: answer.DeclineCode}, nil
-	case resp.StatusCode == http.StatusAccepted && answer.OrderID == o.ID && answer.Amount == gross &&
+	case status == http.StatusAccepted && answer.OrderID == o.ID && answer.Amount == gross &&
 		answer.Currency == currency && answer.Status == "pending":
 		return paymentResult{Outcome: outcomePending}, nil
-	case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity:
+	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
 		// order-api sent a request payment-api refuses, which a retry cannot
 		// fix: an error worth alerting on.
-		return paymentResult{}, fmt.Errorf("payment-api rejected the payment request with %d", resp.StatusCode)
+		return paymentResult{}, fmt.Errorf("payment-api rejected the payment request with %d", status)
 	}
 	// 409 (a concurrent call with this key), 5xx, a redirect, and a 201, 202
 	// or 402 that does not match the order leave the charge unknown.
-	return paymentResult{}, fmt.Errorf("%w: payment-api returned %d", errUnknownOutcome, resp.StatusCode)
+	return paymentResult{}, fmt.Errorf("%w: payment-api returned %d", errUnknownOutcome, status)
 }
