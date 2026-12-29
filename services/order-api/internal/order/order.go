@@ -95,6 +95,9 @@ type Order struct {
 	PaymentToken string
 	DeclineCode  string
 	CreatedAt    time.Time
+	// TraceParent is the trace context of the checkout that created the
+	// order; empty for an order stored before it was kept.
+	TraceParent string
 }
 
 // Item is a requested quantity of a product.

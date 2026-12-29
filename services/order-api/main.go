@@ -115,6 +115,10 @@ func serve(ctx context.Context) error {
 	relayCtx, stopRelay := context.WithCancel(ctx)
 	var relays sync.WaitGroup
 	relays.Go(func() { relay.Run(relayCtx) })
+	// The reconciler runs on ctx, which SIGTERM ends: it then starts nothing
+	// more, and is only awaited here, so the reconciliations in progress end
+	// before the pool closes.
+	relays.Go(func() { svc.RunReconciler(ctx, 5*time.Second) })
 	// Also when the server fails to start; the batch in flight finishes
 	// before the pool closes.
 	defer relays.Wait()

@@ -100,13 +100,13 @@ func (s *Store) Create(ctx context.Context, key string, requestHash []byte, o *O
 		err := tx.QueryRow(ctx, `INSERT INTO orders (id, idempotency_key, request_hash, status, email, first_name, last_name,
 				address_line1, address_line2, postal_code, city, country,
 				shipping_zone, shipping_speed, shipping_rate_source, shipping_net, shipping_tax, shipping_gross,
-				net_total, tax_total, gross_total, payment_token)
-			VALUES ($1, $2, $3, 'pending_payment', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+				net_total, tax_total, gross_total, payment_token, checkout_traceparent)
+			VALUES ($1, $2, $3, 'pending_payment', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, NULLIF($22, ''))
 			ON CONFLICT (idempotency_key) DO NOTHING RETURNING created_at`,
 			o.ID, key, requestHash, o.Customer.Email, o.Customer.FirstName, o.Customer.LastName,
 			o.Address.Line1, o.Address.Line2, o.Address.PostalCode, o.Address.City, o.Address.Country,
 			o.Priced.Shipping.Zone, o.Priced.Shipping.Speed, o.Priced.Shipping.RateSource, o.Priced.Shipping.Net, o.Priced.Shipping.Tax, o.Priced.Shipping.Gross,
-			o.Priced.Totals.Net, o.Priced.Totals.Tax, o.Priced.Totals.Gross, o.PaymentToken,
+			o.Priced.Totals.Net, o.Priced.Totals.Tax, o.Priced.Totals.Gross, o.PaymentToken, o.TraceParent,
 		).Scan(&o.CreatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -137,7 +137,7 @@ func (s *Store) Create(ctx context.Context, key string, requestHash []byte, o *O
 
 const orderColumns = `id::text, status, email, first_name, last_name, address_line1, address_line2, postal_code, city, country,
 	shipping_zone, shipping_speed, shipping_rate_source, shipping_net, shipping_tax, shipping_gross,
-	net_total, tax_total, gross_total, payment_token, coalesce(decline_code, ''), created_at`
+	net_total, tax_total, gross_total, payment_token, coalesce(decline_code, ''), created_at, coalesce(checkout_traceparent, '')`
 
 // ByKey returns the order an idempotency key belongs to, with the fingerprint
 // of the request that created it.
@@ -157,7 +157,7 @@ func (s *Store) load(ctx context.Context, query, arg string, extra ...any) (Orde
 	dest := append([]any{&o.ID, &o.Status, &o.Customer.Email, &o.Customer.FirstName, &o.Customer.LastName,
 		&o.Address.Line1, &o.Address.Line2, &o.Address.PostalCode, &o.Address.City, &o.Address.Country,
 		&o.Priced.Shipping.Zone, &o.Priced.Shipping.Speed, &o.Priced.Shipping.RateSource, &o.Priced.Shipping.Net, &o.Priced.Shipping.Tax, &o.Priced.Shipping.Gross,
-		&o.Priced.Totals.Net, &o.Priced.Totals.Tax, &o.Priced.Totals.Gross, &o.PaymentToken, &o.DeclineCode, &o.CreatedAt}, extra...)
+		&o.Priced.Totals.Net, &o.Priced.Totals.Tax, &o.Priced.Totals.Gross, &o.PaymentToken, &o.DeclineCode, &o.CreatedAt, &o.TraceParent}, extra...)
 	if err := s.pool.QueryRow(ctx, query, arg).Scan(dest...); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Order{}, errNotFound
@@ -189,6 +189,29 @@ func (s *Store) load(ctx context.Context, query, arg string, extra ...any) (Orde
 	return o, err
 }
 
+// ClaimDue takes the pending order most overdue for a reconciliation.
+// Claiming it schedules its next one, which is also the lease that keeps
+// other replicas away: twice as long after each claim, from 30 seconds up to
+// reconcileMaxWait.
+func (s *Store) ClaimDue(ctx context.Context, now time.Time) (Order, bool, error) {
+	var id string
+	// The exponent is bounded, so the count can grow without end.
+	err := s.pool.QueryRow(ctx, `UPDATE orders SET reconciliations = reconciliations + 1,
+			reconcile_at = $1::timestamptz + make_interval(secs => least($3::float8, $2::float8 * power(2, least(reconciliations + 1, 2))))
+		WHERE id = (
+			SELECT id FROM orders WHERE status = 'pending_payment' AND reconcile_at <= $1
+			ORDER BY reconcile_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+		RETURNING id::text`, now, reconcileFirstWait.Seconds(), reconcileMaxWait.Seconds()).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Order{}, false, nil
+	}
+	if err != nil {
+		return Order{}, false, err
+	}
+	o, err := s.Get(ctx, id)
+	return o, err == nil, err
+}
+
 // MarkPaid records a pending order as paid and writes its order.placed event to
 // the outbox in the same transaction (D48, D51). It reports false when the
 // order was no longer pending, for example because a concurrent retry got there
@@ -217,7 +240,7 @@ func (s *Store) MarkFailed(ctx context.Context, orderID, declineCode string) (bo
 var (
 	pendingOrders = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "orders_pending_payment",
-		Help: "Orders waiting for their payment outcome; until the reconciler arrives, only a client retry settles them.",
+		Help: "Orders waiting for their payment outcome; the reconciler follows each to an end.",
 	})
 	oldestPending = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "orders_pending_payment_oldest_age_seconds",

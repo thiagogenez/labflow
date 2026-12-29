@@ -82,6 +82,41 @@ func (p *Payments) Pay(ctx context.Context, o Order) (paymentResult, error) {
 	return res, err
 }
 
+// Get reads the order's payment as payment-api holds it now. A repeated
+// charge request would get the stored answer of the first instead (D51).
+func (p *Payments) Get(ctx context.Context, o Order) (paymentResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base.JoinPath("/v1/payments", o.ID).String(), nil)
+	if err != nil {
+		return paymentResult{}, err
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return paymentResult{}, fmt.Errorf("%w: %w", errUnknownOutcome, err)
+	}
+	defer func() { _ = resp.Body.Close() }() // a failed close of a read body loses nothing
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil || len(raw) > maxResponseBytes || resp.StatusCode != http.StatusOK {
+		return paymentResult{}, fmt.Errorf("%w: payment-api answered the read with %d", errUnknownOutcome, resp.StatusCode)
+	}
+	return parsePayment(o, raw), nil
+}
+
+// parsePayment judges a payment as payment-api renders it against the order:
+// only a succeeded payment of the order's ID, amount and currency is paid.
+func parsePayment(o Order, raw []byte) paymentResult {
+	var p struct {
+		OrderID  string `json:"order_id"`
+		Status   string `json:"status"`
+		Amount   int64  `json:"amount"`
+		Currency string `json:"currency"`
+	}
+	if json.Unmarshal(raw, &p) == nil && p.OrderID == o.ID && p.Status == "succeeded" &&
+		p.Amount == o.Priced.Totals.Gross && p.Currency == currency {
+		return paymentResult{Outcome: outcomePaid}
+	}
+	return paymentResult{Outcome: outcomePending}
+}
+
 func (p *Payments) pay(ctx context.Context, o Order) (paymentResult, error) {
 	gross := o.Priced.Totals.Gross
 	body, _ := json.Marshal(map[string]any{"order_id": o.ID, "token": o.PaymentToken, "amount": gross, "currency": currency}) // cannot fail: plain data

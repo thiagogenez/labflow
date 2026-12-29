@@ -42,19 +42,25 @@ type orderPlaced struct {
 	Priced
 }
 
+// traceParent returns the W3C trace context of ctx's span, or "" outside one.
+func traceParent(ctx context.Context) string {
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	return carrier["traceparent"]
+}
+
 // placedEvent builds the order.placed event of a paid order. It carries only
 // the personal data email-worker needs (D64): never the address or last name.
 func placedEvent(ctx context.Context, o Order) (id string, payload []byte, err error) {
 	// The W3C trace context of the change (D61); every request runs in a span.
-	carrier := propagation.MapCarrier{}
-	propagation.TraceContext{}.Inject(ctx, carrier)
-	if carrier["traceparent"] == "" {
+	parent := traceParent(ctx)
+	if parent == "" {
 		return "", nil, errors.New("order.placed needs a traceparent: the checkout ran outside a span")
 	}
 	e := event{
 		SpecVersion: "1.0", ID: uuid.Must(uuid.NewV7()).String(), Source: eventSource, Type: TypeOrderPlaced,
 		Subject: o.ID, Time: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), DataContentType: "application/json",
-		TraceParent: carrier["traceparent"],
+		TraceParent: parent,
 		Data: orderPlaced{OrderID: o.ID, Priced: o.Priced,
 			Customer: placedCustomer{Email: o.Customer.Email, FirstName: o.Customer.FirstName}},
 	}

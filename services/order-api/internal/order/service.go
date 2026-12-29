@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -58,12 +59,14 @@ type Service struct {
 	quotes   *ShippingQuotes
 	rates    FlatRates
 	log      *slog.Logger
+	// now is the reconciler's clock; tests move it instead of waiting.
+	now func() time.Time
 }
 
 // NewService wires the store, the payment-api and shipping-api clients and
 // the flat rates.
 func NewService(store *Store, payments *Payments, quotes *ShippingQuotes, rates FlatRates, log *slog.Logger) *Service {
-	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, log: log}
+	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, log: log, now: time.Now}
 }
 
 // Quote prices the items for a destination, storing nothing. Shipping costs
@@ -123,7 +126,7 @@ func (s *Service) create(ctx context.Context, key string, fingerprint []byte, re
 		return Order{}, nil, &errPriceChanged{quote: priced}
 	}
 	o := Order{ID: uuid.Must(uuid.NewV7()).String(), Customer: req.Customer, Address: req.Address,
-		Priced: priced, PaymentToken: req.PaymentToken}
+		Priced: priced, PaymentToken: req.PaymentToken, TraceParent: traceParent(ctx)}
 	created, err := s.store.Create(ctx, key, fingerprint, &o)
 	if err != nil || created {
 		return o, fingerprint, err
