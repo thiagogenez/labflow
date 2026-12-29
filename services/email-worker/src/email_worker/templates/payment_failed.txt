@@ -1,0 +1,12 @@
+Hello {{ first_name }},
+
+{{ reason }}
+
+Your order was not placed. You can order again at any time.
+
+Order total  {{ total | euros }} (VAT included)
+
+See the order:
+{{ link }}
+
+LabFlow

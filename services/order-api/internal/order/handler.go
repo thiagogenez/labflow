@@ -60,7 +60,8 @@ func toView(o Order) view {
 		DeclineCode: o.DeclineCode, CreatedAt: o.CreatedAt.UTC().Format(time.RFC3339)}
 }
 
-// create answers 201 when paid, 202 while the payment is pending and 402 when declined.
+// create answers 201 when paid, 202 while the payment is pending, and 402
+// when it failed: declined by the provider, or never confirmed and cancelled.
 func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	var req CheckoutRequest
 	if err := api.DecodeJSON(w, r, &req); err != nil {
@@ -98,6 +99,13 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	case StatusPaid:
 		api.WriteJSON(w, http.StatusCreated, toView(o))
 	case StatusPaymentFailed:
+		if o.DeclineCode == "" {
+			// No provider declined it: the payment never settled and was
+			// cancelled, which is not something to tell the customer's bank.
+			api.WriteProblem(w, r, http.StatusPaymentRequired, "the payment was not confirmed in time and the order was cancelled",
+				map[string]any{"code": "payment_not_confirmed", "order_id": o.ID, "order": toView(o)})
+			return
+		}
 		api.WriteProblem(w, r, http.StatusPaymentRequired, "the payment was declined",
 			map[string]any{"code": "payment_declined", "decline_code": o.DeclineCode, "order_id": o.ID, "order": toView(o)})
 	default:

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -58,12 +59,22 @@ type Service struct {
 	quotes   *ShippingQuotes
 	rates    FlatRates
 	log      *slog.Logger
+	// giveUpAfter is how long after an order's creation the reconciler stops
+	// waiting for its payment and has it cancelled (D51).
+	giveUpAfter time.Duration
+	// now is the reconciler's clock; tests move it instead of waiting.
+	now func() time.Time
 }
 
-// NewService wires the store, the payment-api and shipping-api clients and
-// the flat rates.
-func NewService(store *Store, payments *Payments, quotes *ShippingQuotes, rates FlatRates, log *slog.Logger) *Service {
-	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, log: log}
+// NewService wires the store, the payment-api and shipping-api clients, the
+// flat rates and the reconciler's give-up time.
+func NewService(store *Store, payments *Payments, quotes *ShippingQuotes, rates FlatRates, giveUpAfter time.Duration, log *slog.Logger) *Service {
+	// Every outcome is exported as 0 before it first happens, so an alert on
+	// its increase sees the first one too.
+	for _, outcome := range []string{outcomePaid, outcomeFailed, outcomePending, outcomeMismatch, outcomeUnknown} {
+		reconciliations.WithLabelValues(outcome)
+	}
+	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, giveUpAfter: giveUpAfter, log: log, now: time.Now}
 }
 
 // Quote prices the items for a destination, storing nothing. Shipping costs
@@ -106,6 +117,13 @@ func (s *Service) Checkout(ctx context.Context, key string, fingerprint []byte, 
 	if o.Status != StatusPendingPayment {
 		return o, nil
 	}
+	// At or past the give-up time no charge is sent, from here either: the
+	// reconciler has the payment cancelled, and the order stays pending
+	// until payment-api answers that (D51).
+	if s.givenUp(o) {
+		s.log.InfoContext(ctx, "checkout repeated at or past the give-up time; no charge sent, the order stays pending for the reconciler", "order_id", o.ID)
+		return o, nil
+	}
 	o, err = s.pay(ctx, o)
 	if err != nil {
 		return Order{}, fmt.Errorf("order %s: %w", o.ID, err)
@@ -123,7 +141,7 @@ func (s *Service) create(ctx context.Context, key string, fingerprint []byte, re
 		return Order{}, nil, &errPriceChanged{quote: priced}
 	}
 	o := Order{ID: uuid.Must(uuid.NewV7()).String(), Customer: req.Customer, Address: req.Address,
-		Priced: priced, PaymentToken: req.PaymentToken}
+		Priced: priced, PaymentToken: req.PaymentToken, TraceParent: traceParent(ctx)}
 	created, err := s.store.Create(ctx, key, fingerprint, &o)
 	if err != nil || created {
 		return o, fingerprint, err
@@ -135,7 +153,11 @@ func (s *Service) create(ctx context.Context, key string, fingerprint []byte, re
 // pay charges a pending order and records the outcome. It returns the order
 // as stored, unchanged when the outcome is unknown.
 func (s *Service) pay(ctx context.Context, o Order) (Order, error) {
-	res, err := s.payments.Pay(ctx, o)
+	// The charge request is given up at the order's give-up time, so none is
+	// still being sent after it; recording an answer already received is not.
+	charging, cancel := context.WithTimeout(ctx, o.CreatedAt.Add(s.giveUpAfter).Sub(s.now()))
+	res, err := s.payments.Pay(charging, o)
+	cancel()
 	switch {
 	case errors.Is(err, errUnknownOutcome):
 		checkouts.WithLabelValues(outcomeUnknown).Inc()
@@ -147,19 +169,11 @@ func (s *Service) pay(ctx context.Context, o Order) (Order, error) {
 	checkouts.WithLabelValues(res.Outcome).Inc()
 	switch res.Outcome {
 	case outcomePaid:
-		eventID, payload, err := placedEvent(ctx, o)
-		if err != nil {
+		if err := s.markPaid(ctx, o); err != nil {
 			return o, err
-		}
-		changed, err := s.store.MarkPaid(ctx, o.ID, eventID, payload)
-		if err != nil {
-			return o, err
-		}
-		if changed {
-			s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
 		}
 	case outcomeDeclined:
-		changed, err := s.store.MarkFailed(ctx, o.ID, res.DeclineCode)
+		changed, err := s.store.MarkFailed(ctx, o.ID, res.DeclineCode, nil)
 		if err != nil {
 			return o, err
 		}
@@ -172,6 +186,19 @@ func (s *Service) pay(ctx context.Context, o Order) (Order, error) {
 	}
 	// Read back: a concurrent retry may have settled the order first.
 	return s.store.Get(ctx, o.ID)
+}
+
+// markPaid records a pending order as paid, with its order.placed event.
+func (s *Service) markPaid(ctx context.Context, o Order) error {
+	eventID, payload, err := placedEvent(ctx, o)
+	if err != nil {
+		return err
+	}
+	changed, err := s.store.MarkPaid(ctx, o.ID, eventID, payload)
+	if changed {
+		s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
+	}
+	return err
 }
 
 // Get returns an order.

@@ -78,3 +78,70 @@ def test_headers_refuse_injection(email):
 def test_euros(cents, want):
     """Amounts in cents as euros."""
     assert render.euros(cents) == want
+
+
+FAILED = (
+    Path(__file__).resolve().parents[3]
+    / "contracts/events/examples/labflow.order.payment_failed.v1.json"
+)
+
+
+def failed(**change) -> dict:
+    """The payment_failed example's data, with members replaced."""
+    return json.loads(FAILED.read_bytes())["data"] | change
+
+
+def failure(**change) -> tuple[str, str]:
+    """The failure email's text and HTML alternatives."""
+    return parts(render.payment_failed("e1", NOW, failed(**change), LINK))
+
+
+def test_payment_failed_says_the_card_was_declined():
+    """MAIL-02: the sentence for a declined card."""
+    for part in failure(reason="declined"):
+        assert "Your card was declined, so you have not been charged." in part
+        assert "We could not confirm your payment" not in part
+
+
+def test_payment_failed_says_the_order_was_cancelled():
+    """MAIL-03: the sentence for a payment that never settled."""
+    for part in failure(reason="timed_out"):
+        assert (
+            "We could not confirm your payment, so we cancelled the order."
+            " If a charge still appears, we refund it automatically and email you."
+        ) in part
+        assert "Your card was declined" not in part
+
+
+def test_payment_failed_says_the_order_was_not_placed():
+    """MAIL-04: the closing sentence, whatever the reason."""
+    for reason in ("declined", "timed_out", "something_new"):
+        for part in failure(reason=reason):
+            assert "Your order was not placed. You can order again at any time." in part
+
+
+@pytest.mark.parametrize("reason", ["something_new", "", None, 7, [], {}])
+def test_payment_failed_with_an_unknown_reason_promises_nothing(reason):
+    """MAIL-05: a reason this version does not know gets the neutral
+    sentence, and neither of the two that say what happened to the money."""
+    for part in failure(reason=reason):
+        assert "We could not complete your payment." in part
+        assert "you have not been charged" not in part
+        assert "we refund it automatically" not in part
+
+
+def test_payment_failed_html_escapes_the_first_name():
+    """MAIL-09: a name that is markup shows as text in HTML."""
+    text, html = failure(
+        customer={"email": "ada@example.com", "first_name": "<b>Ada</b>"}
+    )
+    assert "&lt;b&gt;Ada&lt;/b&gt;" in html and "<b>Ada</b>" not in html
+    assert "Hello <b>Ada</b>," in text
+
+
+def test_payment_failed_subject():
+    """MAIL-11: the subject, with the confirmation's sender and message ID."""
+    message = render.payment_failed("e1", NOW, failed(), LINK)
+    assert message["Subject"] == "Your LabFlow order was not placed"
+    assert message["From"] == "LabFlow <orders@labflow.example>"
+    assert message["Message-ID"] == "<e1@labflow.example>"

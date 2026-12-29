@@ -71,6 +71,7 @@ func serve(ctx context.Context) error {
 	shippingURL := env.URL("SHIPPING_API_URL")
 	shippingTimeout := env.Duration("SHIPPING_TIMEOUT", 150*time.Millisecond)
 	env.Check(shippingTimeout <= 500*time.Millisecond, "SHIPPING_TIMEOUT must be at most 500ms, the checkout latency objective")
+	giveUpAfter := giveUpTime(env)
 	ratesFile := env.Required("FLAT_RATES_FILE")
 	brokerURL := rabbitmq.URLFromEnv(env)
 	tokenKey, keyErr := base64.StdEncoding.DecodeString(env.Secret("ORDER_TOKEN_KEY"))
@@ -108,22 +109,38 @@ func serve(ctx context.Context) error {
 	go store.RunPendingGauge(ctx, 30*time.Second, log)
 	// shipping-api never gates readiness: without it, orders ship at the flat rate.
 	svc := order.NewService(store, order.NewPayments(paymentURL),
-		order.NewShippingQuotes(shippingURL, shippingTimeout, log), rates, log)
+		order.NewShippingQuotes(shippingURL, shippingTimeout, log), rates, giveUpAfter, log)
 	// The relay runs beside checkout but never gates it: with the broker
 	// down, orders are still taken and their events wait in the outbox.
 	relay := outbox.NewRelay(pool, rabbitmq.NewPublisher(brokerURL, service+" outbox relay"), log)
 	relayCtx, stopRelay := context.WithCancel(ctx)
 	var relays sync.WaitGroup
 	relays.Go(func() { relay.Run(relayCtx) })
+	// The reconciler stops starting work when SIGTERM ends ctx, or when serve
+	// returns for another reason, such as a server that could not start. It
+	// is awaited too, so the reconciliations in progress end before the pool
+	// closes.
+	reconcilerCtx, stopReconciler := context.WithCancel(ctx)
+	relays.Go(func() { svc.RunReconciler(reconcilerCtx, 5*time.Second) })
 	// Also when the server fails to start; the batch in flight finishes
 	// before the pool closes.
 	defer relays.Wait()
 	defer stopRelay()
+	defer stopReconciler()
 
 	mux := http.NewServeMux()
 	order.Register(mux, svc, tokens, idem, log)
 	httpCfg.Public = true // the storefront calls checkout directly; its traceparent is only a link (D61)
 	return httpserver.New(httpCfg, log, mux, pool.Ping).Run(ctx)
+}
+
+// giveUpTime reads how long the reconciler waits for an order's payment
+// before it has the charge cancelled (D51): 15 minutes unless
+// PAYMENT_GIVE_UP_AFTER says otherwise, and never less than 1 minute.
+func giveUpTime(env *config.Env) time.Duration {
+	giveUpAfter := env.Duration("PAYMENT_GIVE_UP_AFTER", 15*time.Minute)
+	env.Check(giveUpAfter >= time.Minute, "PAYMENT_GIVE_UP_AFTER must be at least 1m: a shorter one cancels charges the provider is still settling")
+	return giveUpAfter
 }
 
 // importCatalogue loads the catalogue file (D68). It runs as the application

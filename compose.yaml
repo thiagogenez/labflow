@@ -292,6 +292,9 @@ services:
       DATABASE_URL: postgres://orders_app@postgres:5432/orders?sslmode=disable
       DATABASE_PASSWORD_FILE: /run/secrets/orders-app
       PAYMENT_API_URL: http://payment-api:8080
+      # Passed through from the shell that starts the stack, if set there;
+      # order-api's default is 15 minutes (D51).
+      PAYMENT_GIVE_UP_AFTER:
       SHIPPING_API_URL: http://shipping-api:8080
       FLAT_RATES_FILE: /etc/order-api/flat-rates.json
       ORDER_TOKEN_KEY_FILE: /run/secrets/order-token-key

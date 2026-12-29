@@ -19,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"github.com/thiagogenez/labflow/libs/go/idempotency"
@@ -26,7 +27,11 @@ import (
 	"github.com/thiagogenez/labflow/services/order-api/migrations"
 )
 
-func TestMain(m *testing.M) { os.Exit(pgtest.Main(m)) }
+func TestMain(m *testing.M) {
+	// The reconciler starts its own spans, outside any request.
+	otel.SetTracerProvider(sdktrace.NewTracerProvider())
+	os.Exit(pgtest.Main(m))
+}
 
 // payRequest is what order-api sends payment-api.
 type payRequest struct {
@@ -39,20 +44,73 @@ type payRequest struct {
 
 // fakePayments stands in for payment-api: it records every charge request and
 // answers as respond says, by default as payment-api does for a paid charge.
+// It records every read of a payment too, and answers it as read says, by
+// default 404, as payment-api does for an order it has no payment for.
 type fakePayments struct {
 	mu       sync.Mutex
 	requests []payRequest
 	respond  func(payRequest) (int, string)
+	reads    []string
+	read     func(orderID string) (int, string)
+	cancels  []string
+	cancel   func(orderID string) (int, string)
+	stalled  chan time.Duration
+	// heldCharges, when set, holds every charge request until its caller
+	// gives up, and reports how long the caller waited.
+	heldCharges chan time.Duration
 }
 
 func (f *fakePayments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v1/payments/"), "/cancel"); ok && r.Method == http.MethodPost {
+		f.mu.Lock()
+		f.cancels = append(f.cancels, id)
+		cancel := f.cancel
+		f.mu.Unlock()
+		// By default as payment-api cancels an order it has no payment for.
+		status, body := http.StatusOK, `{"order_id":"`+id+`","status":"cancelled"}`
+		if cancel != nil {
+			status, body = cancel(id)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+		return
+	}
+	if id, ok := strings.CutPrefix(r.URL.Path, "/v1/payments/"); ok && r.Method == http.MethodGet {
+		f.mu.Lock()
+		f.reads = append(f.reads, id)
+		read, stalled := f.read, f.stalled
+		f.mu.Unlock()
+		status, body := http.StatusNotFound, `{"type":"about:blank","title":"Not Found","status":404,"detail":"no payment for this order"}`
+		if stalled != nil {
+			// Hold the read until order-api gives the call up, and say how long that took.
+			started := time.Now()
+			<-r.Context().Done()
+			stalled <- time.Since(started)
+			return
+		}
+		if read != nil {
+			status, body = read(id)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+		return
+	}
 	var req payRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	req.Key = r.Header.Get(idempotency.Header)
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
-	respond := f.respond
+	respond, heldCharges := f.respond, f.heldCharges
 	f.mu.Unlock()
+	if heldCharges != nil {
+		// Hold the charge until order-api gives the call up, and say how long that took.
+		started := time.Now()
+		<-r.Context().Done()
+		heldCharges <- time.Since(started)
+		return
+	}
 	status, body := respond(req)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -63,6 +121,49 @@ func (f *fakePayments) answer(respond func(payRequest) (int, string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.respond = respond
+}
+
+// reading sets how the stand-in answers GET /v1/payments/{order_id}.
+func (f *fakePayments) reading(read func(orderID string) (int, string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.read = read
+}
+
+// cancelling sets how the stand-in answers POST /v1/payments/{order_id}/cancel.
+func (f *fakePayments) cancelling(cancel func(orderID string) (int, string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancel = cancel
+}
+
+// cancelCalls returns the order IDs whose cancellation was asked, in order.
+func (f *fakePayments) cancelCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cancels...)
+}
+
+// stallReads makes the stand-in hold every read until its caller gives up,
+// and report on the channel how long the caller waited.
+func (f *fakePayments) stallReads(waited chan time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stalled = waited
+}
+
+// readCalls returns the order IDs whose payment was read, in order.
+func (f *fakePayments) readCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.reads...)
+}
+
+// payment answers a read as payment-api renders a payment in that status.
+func payment(status string, amount int64) func(string) (int, string) {
+	return func(orderID string) (int, string) {
+		return http.StatusOK, fmt.Sprintf(`{"order_id":%q,"status":%q,"amount":%d,"currency":"EUR"}`, orderID, status, amount)
+	}
 }
 
 func (f *fakePayments) calls() []payRequest {
@@ -166,6 +267,26 @@ type testAPI struct {
 	pay    *fakePayments
 	ship   *fakeShipping
 	tokens *Tokens
+	svc    *Service
+	clock  *clock
+}
+
+// clock is the reconciler's clock in tests, moved instead of waited on.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
 }
 
 func newAPI(t *testing.T) *testAPI {
@@ -187,7 +308,9 @@ func newAPI(t *testing.T) *testAPI {
 	tokens, _ := NewTokens(key)
 	log := slog.New(slog.DiscardHandler)
 	mux := http.NewServeMux()
-	svc := NewService(store, NewPayments(base), NewShippingQuotes(shipBase, time.Second, log), testRates(t), log)
+	svc := NewService(store, NewPayments(base), NewShippingQuotes(shipBase, time.Second, log), testRates(t), 15*time.Minute, log)
+	clk := &clock{t: time.Now()}
+	svc.now = clk.now
 	Register(mux, svc, tokens, idempotency.NewStore(pool, log), log)
 	// Every request runs in a span, as behind libs/go/httpserver.
 	tp := sdktrace.NewTracerProvider()
@@ -197,7 +320,7 @@ func newAPI(t *testing.T) *testAPI {
 		defer span.End()
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	})
-	return &testAPI{h: traced, pool: pool, pay: pay, ship: ship, tokens: tokens}
+	return &testAPI{h: traced, pool: pool, pay: pay, ship: ship, tokens: tokens, svc: svc, clock: clk}
 }
 
 func checkoutBody(mutate func(map[string]any)) string {

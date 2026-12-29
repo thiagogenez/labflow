@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<body>
+<p>Hello {{ first_name }},</p>
+<p>{{ reason }}</p>
+<p>Your order was not placed. You can order again at any time.</p>
+<table>
+<tr><td><strong>Order total</strong> (VAT included)</td><td><strong>{{ total | euros }}</strong></td></tr>
+</table>
+<p><a href="{{ link }}">See the order</a>.</p>
+<p>LabFlow</p>
+</body>
+</html>

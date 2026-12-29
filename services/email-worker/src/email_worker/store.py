@@ -76,13 +76,14 @@ class Store:
             self._conn = None
 
     def save_contact(
-        self, order_id: str, email: str, first_name: str, paid_at: datetime
+        self, order_id: str, email: str, first_name: str, settled_at: datetime
     ) -> None:
-        """Keeps the order's contact until 60 days after payment."""
+        """Keeps the order's contact until 60 days after its payment or its
+        failure (D64)."""
         with self._connection() as conn:
             conn.execute(
                 _SAVE_CONTACT,
-                (order_id, email, first_name, paid_at + CONTACT_RETENTION),
+                (order_id, email, first_name, settled_at + CONTACT_RETENTION),
             )
 
     def undeliverable(self, order_id: str) -> bool:
