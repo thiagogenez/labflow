@@ -230,11 +230,26 @@ func (s *Store) MarkPaid(ctx context.Context, orderID, eventID string, payload [
 	return changed, err
 }
 
-// MarkFailed records a pending order whose payment was declined.
-func (s *Store) MarkFailed(ctx context.Context, orderID, declineCode string) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `UPDATE orders SET status = 'payment_failed', decline_code = $2, updated_at = now()
-		WHERE id = $1 AND status = 'pending_payment'`, orderID, declineCode)
-	return tag.RowsAffected() > 0, err
+// MarkFailed records a pending order whose payment failed, with the
+// provider's decline code if it declined, and writes the order's
+// order.payment_failed event, if one is given, to the outbox in the same
+// transaction (D48, D51). Checkout gives none: the customer saw the decline.
+// It reports false when the order was no longer pending.
+func (s *Store) MarkFailed(ctx context.Context, orderID, declineCode string, e *outbox.Event) (bool, error) {
+	changed := false
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE orders SET status = 'payment_failed', decline_code = NULLIF($2, ''), updated_at = now()
+			WHERE id = $1 AND status = 'pending_payment'`, orderID, declineCode)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		changed = true
+		if e == nil {
+			return nil
+		}
+		return outbox.Write(ctx, tx, *e)
+	})
+	return changed && err == nil, err
 }
 
 var (

@@ -162,7 +162,7 @@ func (s *Service) pay(ctx context.Context, o Order) (Order, error) {
 			s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
 		}
 	case outcomeDeclined:
-		changed, err := s.store.MarkFailed(ctx, o.ID, res.DeclineCode)
+		changed, err := s.store.MarkFailed(ctx, o.ID, res.DeclineCode, nil)
 		if err != nil {
 			return o, err
 		}

@@ -1,12 +1,15 @@
 package order
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"github.com/thiagogenez/labflow/libs/go/idempotency"
@@ -318,6 +322,185 @@ func TestReconcilerIsCountedAndPendingOrdersAreSeen(t *testing.T) {
 		<-done
 		if n, age := testutil.ToFloat64(pendingOrders), testutil.ToFloat64(oldestPending); n != 1 || age < 20*60 {
 			t.Errorf("orders_pending_payment %v, oldest age %v s; want 1 and at least 1200", n, age)
+		}
+	})
+}
+
+// failedPayment and cancelledPayment answer a read as payment-api renders a
+// declined charge and a cancelled payment; one cancelled before any charge
+// was requested has no amount or currency.
+func failedPayment(orderID string) (int, string) {
+	return http.StatusOK, `{"order_id":"` + orderID + `","status":"failed","amount":13240,"currency":"EUR","decline_code":"insufficient_funds"}`
+}
+
+func cancelledPayment(orderID string) (int, string) {
+	return http.StatusOK, `{"order_id":"` + orderID + `","status":"cancelled"}`
+}
+
+// checkPaymentFailed checks an order.payment_failed against its schema, with
+// format assertion, and against the order it is about.
+func checkPaymentFailed(payload []byte, orderID, reason string) error {
+	c := jsonschema.NewCompiler()
+	c.AssertFormat()
+	schema, err := c.Compile("../../../../contracts/events/labflow.order.payment_failed.v1.schema.json")
+	if err != nil {
+		return err
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	if err := schema.Validate(doc); err != nil {
+		return fmt.Errorf("order.payment_failed does not match its schema: %w", err)
+	}
+	var e struct {
+		Source  string         `json:"source"`
+		Type    string         `json:"type"`
+		Subject string         `json:"subject"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(payload, &e); err != nil {
+		return err
+	}
+	want := map[string]any{
+		"order_id": orderID, "customer": map[string]any{"email": "ada@example.com", "first_name": "Ada"},
+		"gross_amount": float64(orderTotal), "currency": "EUR", "reason": reason,
+	}
+	if e.Source != "/order-api" || e.Type != TypeOrderPaymentFailed || e.Subject != orderID || !reflect.DeepEqual(e.Data, want) {
+		return fmt.Errorf("event %s %s about %s with data %v; want /order-api %s about %s with data %v",
+			e.Source, e.Type, e.Subject, e.Data, TypeOrderPaymentFailed, orderID, want)
+	}
+	return nil
+}
+
+func TestReconcilerFailsAnOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		read        func(string) (int, string)
+		reason      string
+		declineCode string
+	}{
+		{"REC-04 a failed payment fails the order with its decline code and writes one payment_failed event, reason declined, in the same transaction",
+			failedPayment, "declined", "insufficient_funds"},
+		{"REC-05 a cancelled payment fails the order and writes one payment_failed event, reason timed_out, in the same transaction",
+			cancelledPayment, "timed_out", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newAPI(t)
+			id := pendingOrder(t, a)
+			a.pay.reading(tt.read)
+			// With no outbox to write the event to, the order must not fail.
+			a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+			a.at(t, id, 15*time.Second)
+			a.svc.Reconcile(t.Context())
+			if got := a.status(t, id); got != StatusPendingPayment {
+				t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
+			}
+			a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+			a.at(t, id, 45*time.Second)
+			a.svc.Reconcile(t.Context())
+			failed := a.events(t, id, TypeOrderPaymentFailed)
+			if got := a.status(t, id); got != StatusPaymentFailed || len(failed) != 1 || len(a.events(t, id, TypeOrderPlaced)) != 0 {
+				t.Fatalf("the order is %s with %d payment_failed and %d order.placed events; want payment_failed with 1 and 0",
+					got, len(failed), len(a.events(t, id, TypeOrderPlaced)))
+			}
+			if err := checkPaymentFailed(failed[0], id, tt.reason); err != nil {
+				t.Fatalf("%v\n%s", err, failed[0])
+			}
+			if n := a.count(t, `SELECT count(*) FROM orders WHERE id = $1 AND coalesce(decline_code, '') = $2`, id, tt.declineCode); n != 1 {
+				t.Errorf("the order's decline code is not %q", tt.declineCode)
+			}
+			a.at(t, id, 10*time.Minute)
+			if n := a.svc.Reconcile(t.Context()); n != 0 || len(a.events(t, id, TypeOrderPaymentFailed)) != 1 {
+				t.Errorf("a failed order was reconciled again: %d orders, %d events", n, len(a.events(t, id, TypeOrderPaymentFailed)))
+			}
+		})
+	}
+
+	t.Run("REC-21 a decline answered to the checkout itself fails the order and writes no payment_failed event", func(t *testing.T) {
+		a := newAPI(t)
+		a.pay.answer(declined)
+		w, out := a.do(t, http.MethodPost, "/v1/orders", uuid.NewString(), "", checkoutBody(nil))
+		if w.Code != http.StatusPaymentRequired {
+			t.Fatalf("checkout answered %d %v, want 402", w.Code, out)
+		}
+		id := out["order_id"].(string)
+		if got := a.status(t, id); got != StatusPaymentFailed || a.count(t, `SELECT count(*) FROM outbox`) != 0 {
+			t.Fatalf("the order is %s with %d outbox rows, want payment_failed with none", got, a.count(t, `SELECT count(*) FROM outbox`))
+		}
+	})
+}
+
+func TestPaymentFailedEvent(t *testing.T) {
+	t.Run("EVT-01 the event matches its closed schema: order, customer email and first name, total, currency and reason", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.reading(failedPayment)
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		failed := a.events(t, id, TypeOrderPaymentFailed)
+		if len(failed) != 1 {
+			t.Fatalf("%d payment_failed events, want 1", len(failed))
+		}
+		if err := checkPaymentFailed(failed[0], id, "declined"); err != nil {
+			t.Fatalf("%v\n%s", err, failed[0])
+		}
+		// Closed: one more member in data, or a reason outside the two, is refused.
+		for name, change := range map[string]func(data map[string]any){
+			"a last name":    func(data map[string]any) { data["customer"].(map[string]any)["last_name"] = "Lovelace" },
+			"a decline code": func(data map[string]any) { data["decline_code"] = "insufficient_funds" },
+			"another reason": func(data map[string]any) { data["reason"] = "refused" },
+		} {
+			var e map[string]any
+			_ = json.Unmarshal(failed[0], &e)
+			change(e["data"].(map[string]any))
+			changed, _ := json.Marshal(e)
+			if err := checkPaymentFailed(changed, id, "declined"); err == nil || !strings.Contains(err.Error(), "does not match its schema") {
+				t.Errorf("an event with %s passed the schema: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("EVT-04 neither the card token nor the order access token reaches an event, an outbox row or a log line of the reconciler", func(t *testing.T) {
+		a := newAPI(t)
+		var logs bytes.Buffer
+		a.svc.log = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		a.pay.answer(pendingAtProvider)
+		tokens := []string{"tok_test"}
+		var ids []string
+		for range 3 {
+			w, out := a.do(t, http.MethodPost, "/v1/orders", uuid.NewString(), "", checkoutBody(nil))
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("checkout answered %d %v", w.Code, out)
+			}
+			ids = append(ids, out["order_id"].(string))
+			tokens = append(tokens, out["access_token"].(string))
+		}
+		// One order paid, one failed, one whose read settles nothing.
+		a.pay.reading(func(id string) (int, string) {
+			switch id {
+			case ids[0]:
+				return payment("succeeded", orderTotal)(id)
+			case ids[1]:
+				return failedPayment(id)
+			}
+			return payment("succeeded", 1)(id)
+		})
+		a.at(t, ids[2], 15*time.Second)
+		if n := a.svc.Reconcile(t.Context()); n != 3 {
+			t.Fatalf("%d orders reconciled, want 3", n)
+		}
+		var rows string
+		if err := a.pool.QueryRow(context.Background(), `SELECT coalesce(string_agg(row_to_json(o)::text, ' '), '') FROM outbox o`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if a.count(t, `SELECT count(*) FROM outbox`) != 2 || logs.Len() == 0 {
+			t.Fatalf("%d outbox rows and %d bytes of log; the test needs 2 rows and some log", a.count(t, `SELECT count(*) FROM outbox`), logs.Len())
+		}
+		for _, token := range tokens {
+			if strings.Contains(rows, token) || strings.Contains(logs.String(), token) {
+				t.Errorf("the token %q reached an outbox row or the log", token)
+			}
 		}
 	})
 }

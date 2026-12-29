@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "labflow.order.payment_failed.v1",
+  "description": "An order's payment failed after the customer had left the checkout: the card provider declined the charge, or order-api gave up waiting for it and had it cancelled. The order was not placed. A decline the customer saw at checkout emits nothing. The amount is an integer in minor units of the currency.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "properties": {
+    "type": { "const": "labflow.order.payment_failed.v1" },
+    "source": { "const": "/order-api" },
+    "subject": { "description": "Equal to data.order_id." },
+    "time": { "description": "When order-api recorded the failure, in UTC." },
+    "data": {
+      "type": "object",
+      "required": ["order_id", "customer", "gross_amount", "currency", "reason"],
+      "properties": {
+        "order_id": { "$ref": "envelope.schema.json#/$defs/uuid7" },
+        "customer": {
+          "description": "Only the personal data email-worker needs; brokers keep it for at most 7 days. Never add addresses or other personal data.",
+          "type": "object",
+          "required": ["email", "first_name"],
+          "properties": {
+            "email": { "type": "string", "format": "email", "maxLength": 254 },
+            "first_name": {
+              "description": "Customer-supplied text: no control characters (C0, DEL or C1).",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$"
+            }
+          },
+          "unevaluatedProperties": false
+        },
+        "gross_amount": {
+          "description": "The order's total, which was not charged. At most 2^53 - 1, the largest integer every JSON parser reads exactly (RFC 7493).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "currency": {
+          "description": "ISO 4217 code. EUR is the only currency; adding one is an incompatible change (a new major type), as in labflow.order.placed.v1.",
+          "const": "EUR"
+        },
+        "reason": {
+          "description": "declined: the card provider refused the charge. timed_out: no outcome came in time, and the payment was cancelled; a charge that still appears is refunded. Consumers tolerate values they do not know.",
+          "enum": ["declined", "timed_out"]
+        }
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

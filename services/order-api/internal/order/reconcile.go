@@ -12,6 +12,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/thiagogenez/labflow/libs/go/outbox"
 )
 
 const (
@@ -122,8 +124,31 @@ func (s *Service) settle(ctx context.Context, o Order) (string, error) {
 		if changed {
 			s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
 		}
+	case outcomeDeclined:
+		return outcomeFailed, s.fail(ctx, o, res.DeclineCode, reasonDeclined)
+	case outcomeCancelled:
+		return outcomeFailed, s.fail(ctx, o, "", reasonTimedOut)
 	case outcomeMismatch:
 		s.log.ErrorContext(ctx, "payment-api answered a payment that is not the order's; the order stays pending", "order_id", o.ID)
 	}
 	return res.Outcome, nil
+}
+
+// outcomeFailed is the reconciliation counter's label for an order found
+// failed: its payment was declined or cancelled.
+const outcomeFailed = "failed"
+
+// fail records that the order's payment failed and writes the event that has
+// the customer told, who left the checkout without an answer.
+func (s *Service) fail(ctx context.Context, o Order, declineCode, reason string) error {
+	eventID, payload, err := failedEvent(ctx, o, reason)
+	if err != nil {
+		return err
+	}
+	changed, err := s.store.MarkFailed(ctx, o.ID, declineCode,
+		&outbox.Event{ID: eventID, Topic: outboxTopic, AggregateID: o.ID, Type: TypeOrderPaymentFailed, Payload: payload})
+	if changed {
+		s.log.InfoContext(ctx, "order payment failed", "order_id", o.ID, "reason", reason, "event_id", eventID)
+	}
+	return err
 }
