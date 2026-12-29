@@ -497,20 +497,22 @@ refund_event = partial(example_event, REFUNDED)
 
 
 def contacts(conninfo: str) -> list[tuple]:
-    """Every stored contact's order ID, email and first name."""
+    """Every stored contact, whole: order ID, email, first name, when it is
+    deleted and when it was refused."""
     with psycopg.connect(conninfo) as conn:
         return conn.execute(
-            "SELECT order_id::text, email, first_name FROM contacts"
+            "SELECT order_id::text, email, first_name, delete_after, undeliverable_at"
+            " FROM contacts"
         ).fetchall()
 
 
-def store_contact(conninfo: str, order_id: str, undeliverable: bool) -> None:
-    """Stores Ada as the order's contact, refused for good or not."""
+def store_refused_contact(conninfo: str, order_id: str) -> None:
+    """Stores Ada as the order's contact, refused for good."""
     with psycopg.connect(conninfo) as conn:
         conn.execute(
             "INSERT INTO contacts (order_id, email, first_name, delete_after, undeliverable_at)"
-            " VALUES (%s, 'ada@example.com', 'Ada', now() + interval '60 days', %s)",
-            (order_id, datetime.now(UTC) if undeliverable else None),
+            " VALUES (%s, 'ada@example.com', 'Ada', now() + interval '60 days', now())",
+            (order_id,),
         )
 
 
@@ -560,7 +562,7 @@ def test_payment_failed_skips_an_undeliverable_contact(w):
     """MAIL-08: no email to a contact the mail server refused for good."""
     undeliverable = count(EMAILS_TOTAL, outcome="undeliverable")
     _, order_id, _, body = failure_event()
-    store_contact(w.conninfo, order_id, undeliverable=True)
+    store_refused_contact(w.conninfo, order_id)
     w.handler()(Delivery(body))
     assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
     assert count(EMAILS_TOTAL, outcome="undeliverable") == undeliverable + 1
@@ -582,7 +584,7 @@ def test_late_charge_refunded_email_goes_to_the_customer(w):
         customer={"email": "grace@example.com", "first_name": "Grace"}, amount=4250
     )
     # Another contact stored for the order is not who the email goes to.
-    store_contact(w.conninfo, order_id, undeliverable=False)
+    w.store.save_contact(order_id, "ada@example.com", "Ada", datetime.now(UTC))
     w.handler()(Delivery(body))
     [received] = w.inbox.messages()
     assert [to["Address"] for to in received["To"]] == ["grace@example.com"]
@@ -608,7 +610,7 @@ def test_late_charge_refunded_skips_an_undeliverable_contact(w):
     """LCE-07: no email to a contact the mail server refused for good."""
     undeliverable = count(EMAILS_TOTAL, outcome="undeliverable")
     _, order_id, _, body = refund_event()
-    store_contact(w.conninfo, order_id, undeliverable=True)
+    store_refused_contact(w.conninfo, order_id)
     w.handler()(Delivery(body))
     assert w.mail.calls == 0 and not w.inbox.messages() and not w.sends()
     assert count(EMAILS_TOTAL, outcome="undeliverable") == undeliverable + 1
@@ -681,7 +683,7 @@ def test_late_charge_refunded_without_what_its_email_needs_is_rejected(
     with pytest.raises(Reject):
         # A store with no methods: asking anything of it fails the test.
         w.handler(store=object())(Delivery(json.dumps(body).encode()))
-    assert w.mail.calls == 0 and not w.sends() and not contacts(w.conninfo)
+    assert w.mail.calls == 0
 
 
 def test_late_charge_refunded_stores_no_contact(w):
@@ -693,6 +695,25 @@ def test_late_charge_refunded_stores_no_contact(w):
     _, order_id, _, body = refund_event(
         customer={"email": "grace@example.com", "first_name": "Grace"}
     )
-    store_contact(w.conninfo, order_id, undeliverable=False)
+    w.store.save_contact(order_id, "ada@example.com", "Ada", datetime.now(UTC))
+    stored = contacts(w.conninfo)
     w.handler()(Delivery(body))
-    assert contacts(w.conninfo) == [(order_id, "ada@example.com", "Ada")]
+    assert stored[0][:3] == (order_id, "ada@example.com", "Ada")
+    assert contacts(w.conninfo) == stored
+
+
+def test_late_charge_refunded_refused_leaves_the_stored_contact(w):
+    """LCE-11: a refund email the mail server refuses for good is recorded
+    as failed and marks no contact, since the event stored none."""
+    refused = count(EMAILS_TOTAL, outcome="refused")
+    event_id, order_id, _, body = refund_event(
+        customer={"email": "grace@example.com", "first_name": "Grace"}
+    )
+    w.store.save_contact(order_id, "ada@example.com", "Ada", datetime.now(UTC))
+    stored = contacts(w.conninfo)
+    w.inbox.chaos(recipient=550)
+    w.handler()(Delivery(body))
+    w.inbox.chaos()
+    assert w.sends() == [(event_id, "failed", 1, 550)]
+    assert count(EMAILS_TOTAL, outcome="refused") == refused + 1
+    assert contacts(w.conninfo) == stored

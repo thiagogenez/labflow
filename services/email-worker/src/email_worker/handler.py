@@ -182,10 +182,10 @@ class Handler:
         if (refusal := state.get("refused")) is not None:
             code, stage = refusal
             # Only a refused recipient is a fault of the address; a refused
-            # sender or message is not, and later emails may go through.
-            if self.store.refused(
-                event_id, claim_id, order_id, code, stage == "recipient"
-            ):
+            # sender or message is not, and later emails may go through. An
+            # event that stores no contact marks none either.
+            marks = stage == "recipient" and fields["event_type"] in _SETTLES
+            if self.store.refused(event_id, claim_id, order_id, code, marks):
                 EMAILS.labels("refused").inc()
             self.log.warning(
                 "the mail server refused the email for good",

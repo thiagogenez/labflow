@@ -19,7 +19,7 @@ Implementation started on 2026-11-20. This table is the source of truth for what
 | Payments: `psp-simulator` and `payment-api` in Docker Compose; `payment-api` cancels a charge on request and refunds one that succeeds after its cancellation | Compose tested locally; Go tests in CI |
 | Checkout: `order-api` (catalogue, quotes, orders, outbox, payment reconciler) in Docker Compose | Compose tested locally; Go tests in CI |
 | Shipping: `shipping-api` quotes from rate cards, and `order-api` falls back to its flat rate, in Docker Compose | Compose tested locally; Python and Go tests in CI |
-| Email: `email-worker` sends order confirmations, payment-failure emails and late-charge refund emails through Mailpit in Docker Compose | Compose tested locally; Python tests in CI |
+| Email: `email-worker` sends order confirmations and payment-failure emails through Mailpit in Docker Compose, and late-charge refund emails once order-api publishes their event | Compose tested locally; Python tests in CI |
 | Other services (stock, analytics, storefront) | Planned |
 | Message broker adapters (RabbitMQ, Kafka, SNS + SQS) | RabbitMQ: `order-api` publishes `order.placed` through its outbox, in Docker Compose; Kafka and SNS + SQS planned |
 | Signed multi-arch images on GHCR | Planned |
