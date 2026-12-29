@@ -3,13 +3,17 @@ package order
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"github.com/thiagogenez/labflow/libs/go/idempotency"
@@ -165,6 +169,155 @@ func TestReconcilerSettlesAPendingOrder(t *testing.T) {
 		_ = json.Unmarshal(placed[0], &e)
 		if want := span.SpanContext().TraceID().String(); !strings.HasPrefix(e.TraceParent, "00-"+want+"-") {
 			t.Errorf("traceparent %q, want the checkout's trace %s", e.TraceParent, want)
+		}
+	})
+}
+
+// reconciled returns how often the reconciler counted an outcome.
+func reconciled(outcome string) float64 {
+	return testutil.ToFloat64(reconciliations.WithLabelValues(outcome))
+}
+
+func TestReconcilerLeavesAnUnsettledOrderPending(t *testing.T) {
+	// An answer that is not the order's payment settles nothing.
+	for name, read := range map[string]func(string) (int, string){
+		"a payment of another amount": payment("succeeded", orderTotal+1),
+		"a payment in another currency": func(id string) (int, string) {
+			return http.StatusOK, `{"order_id":"` + id + `","status":"succeeded","amount":13240,"currency":"USD"}`
+		},
+		"a payment of another order": func(string) (int, string) {
+			return http.StatusOK, `{"order_id":"0190aa52-7a3c-7e41-9d6b-5d2c3a1b9f00","status":"succeeded","amount":13240,"currency":"EUR"}`
+		},
+	} {
+		t.Run("REC-09 leaves the order pending after "+name, func(t *testing.T) {
+			a := newAPI(t)
+			id := pendingOrder(t, a)
+			a.pay.reading(read)
+			mismatches := reconciled("mismatch")
+			a.at(t, id, 15*time.Second)
+			a.svc.Reconcile(t.Context())
+			if got := a.status(t, id); got != StatusPendingPayment || len(a.events(t, id, TypeOrderPlaced)) != 0 {
+				t.Fatalf("the order is %s with %d events, want pending_payment with none", got, len(a.events(t, id, TypeOrderPlaced)))
+			}
+			if got := reconciled("mismatch") - mismatches; got != 1 {
+				t.Errorf("mismatch counted %v times, want 1", got)
+			}
+		})
+	}
+
+	// payment-api gives no usable answer: the order waits for its next read.
+	for name, read := range map[string]func(stalled chan struct{}) func(string) (int, string){
+		"a server error": func(chan struct{}) func(string) (int, string) {
+			return func(string) (int, string) { return http.StatusInternalServerError, `{"status":500}` }
+		},
+		"a status with no meaning": func(chan struct{}) func(string) (int, string) {
+			return func(string) (int, string) { return http.StatusTeapot, `{}` }
+		},
+		"a body that is not JSON": func(chan struct{}) func(string) (int, string) {
+			return func(string) (int, string) { return http.StatusOK, `<html>` }
+		},
+		"no answer in time": func(stalled chan struct{}) func(string) (int, string) {
+			return func(string) (int, string) { <-stalled; return http.StatusOK, `{}` }
+		},
+	} {
+		t.Run("REC-10 leaves the order pending and reads it again after "+name, func(t *testing.T) {
+			a := newAPI(t)
+			a.svc.payments.client.Timeout = 100 * time.Millisecond
+			id := pendingOrder(t, a)
+			// Released before the stand-in closes, which waits for its handlers.
+			stalled := make(chan struct{})
+			t.Cleanup(func() { close(stalled) })
+			a.pay.reading(read(stalled))
+			a.at(t, id, 15*time.Second)
+			a.svc.Reconcile(t.Context())
+			if got := a.status(t, id); got != StatusPendingPayment {
+				t.Fatalf("the order is %s, want pending_payment", got)
+			}
+			// The next read is due as after any other: 30 seconds later.
+			a.pay.reading(payment("succeeded", orderTotal))
+			a.at(t, id, 45*time.Second)
+			if n := a.svc.Reconcile(t.Context()); n != 1 || a.status(t, id) != StatusPaid {
+				t.Fatalf("at the next due time: %d orders reconciled, order %s; want 1 and paid", n, a.status(t, id))
+			}
+		})
+	}
+	t.Run("REC-10 leaves the order pending when payment-api cannot be reached", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		unknown := reconciled("unknown")
+		a.svc.payments.base, _ = url.Parse("http://127.0.0.1:1") // nothing listens
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		if got := a.status(t, id); got != StatusPendingPayment {
+			t.Fatalf("the order is %s, want pending_payment", got)
+		}
+		if got := reconciled("unknown") - unknown; got != 1 {
+			t.Errorf("unknown counted %v times, want 1", got)
+		}
+	})
+}
+
+func TestReconcilerIsCountedAndPendingOrdersAreSeen(t *testing.T) {
+	t.Run("OBS-01 counts every reconciliation by outcome, with no order ID among the labels", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		before := map[string]float64{}
+		for _, outcome := range []string{"paid", "failed", "pending", "mismatch", "unknown"} {
+			before[outcome] = reconciled(outcome)
+		}
+		a.pay.reading(payment("pending", orderTotal))
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		a.pay.reading(payment("succeeded", orderTotal))
+		a.at(t, id, 45*time.Second)
+		a.svc.Reconcile(t.Context())
+		if pending, paid := reconciled("pending")-before["pending"], reconciled("paid")-before["paid"]; pending != 1 || paid != 1 {
+			t.Fatalf("pending counted %v times and paid %v, want 1 and 1", pending, paid)
+		}
+		for _, outcome := range []string{"failed", "mismatch", "unknown"} {
+			if got := reconciled(outcome) - before[outcome]; got != 0 {
+				t.Errorf("%s counted %v times, want 0", outcome, got)
+			}
+		}
+		// The only label is the outcome: an order ID would make one series per order.
+		metrics, err := prometheus.DefaultGatherer.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, family := range metrics {
+			if family.GetName() != "order_payment_reconciliations_total" {
+				continue
+			}
+			for _, m := range family.GetMetric() {
+				if labels := m.GetLabel(); len(labels) != 1 || labels[0].GetName() != "outcome" {
+					t.Errorf("labels %v, want only outcome", labels)
+				}
+			}
+			return
+		}
+		t.Error("order_payment_reconciliations_total is not exported")
+	})
+
+	t.Run("OBS-02 the pending gauges show an order however long it has been reconciled", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.reading(payment("pending", orderTotal))
+		for _, age := range []time.Duration{15 * time.Second, 45 * time.Second, 105 * time.Second} {
+			a.at(t, id, age)
+			a.svc.Reconcile(t.Context())
+		}
+		a.exec(t, `UPDATE orders SET created_at = now() - interval '20 minutes'`)
+		ctx, stop := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { NewStore(a.pool).RunPendingGauge(ctx, time.Hour, slog.New(slog.DiscardHandler)); close(done) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for testutil.ToFloat64(oldestPending) < 20*60 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		stop()
+		<-done
+		if n, age := testutil.ToFloat64(pendingOrders), testutil.ToFloat64(oldestPending); n != 1 || age < 20*60 {
+			t.Errorf("orders_pending_payment %v, oldest age %v s; want 1 and at least 1200", n, age)
 		}
 	})
 }

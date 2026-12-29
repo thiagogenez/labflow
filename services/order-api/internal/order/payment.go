@@ -33,6 +33,9 @@ const (
 	outcomeDeclined = "declined"
 	outcomePending  = "pending"
 	outcomeUnknown  = "unknown"
+	// outcomeMismatch is an answer that is not this order's payment: it
+	// settles nothing. Only a read gives it.
+	outcomeMismatch = "mismatch"
 )
 
 var (
@@ -102,7 +105,8 @@ func (p *Payments) Get(ctx context.Context, o Order) (paymentResult, error) {
 }
 
 // parsePayment judges a payment as payment-api renders it against the order:
-// only a succeeded payment of the order's ID, amount and currency is paid.
+// only a succeeded payment of the order's ID, amount and currency is paid,
+// and anything that is not this order's payment is a mismatch.
 func parsePayment(o Order, raw []byte) paymentResult {
 	var p struct {
 		OrderID  string `json:"order_id"`
@@ -110,11 +114,18 @@ func parsePayment(o Order, raw []byte) paymentResult {
 		Amount   int64  `json:"amount"`
 		Currency string `json:"currency"`
 	}
-	if json.Unmarshal(raw, &p) == nil && p.OrderID == o.ID && p.Status == "succeeded" &&
-		p.Amount == o.Priced.Totals.Gross && p.Currency == currency {
-		return paymentResult{Outcome: outcomePaid}
+	if json.Unmarshal(raw, &p) != nil || p.OrderID != o.ID {
+		return paymentResult{Outcome: outcomeMismatch}
 	}
-	return paymentResult{Outcome: outcomePending}
+	switch p.Status {
+	case "succeeded":
+		if p.Amount == o.Priced.Totals.Gross && p.Currency == currency {
+			return paymentResult{Outcome: outcomePaid}
+		}
+	case "pending":
+		return paymentResult{Outcome: outcomePending}
+	}
+	return paymentResult{Outcome: outcomeMismatch}
 }
 
 func (p *Payments) pay(ctx context.Context, o Order) (paymentResult, error) {

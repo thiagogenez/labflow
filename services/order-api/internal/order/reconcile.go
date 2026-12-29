@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -25,7 +27,15 @@ const (
 	reconcileTimeout = 15 * time.Second
 )
 
-var tracer = otel.Tracer("github.com/thiagogenez/labflow/services/order-api/internal/order")
+var (
+	tracer = otel.Tracer("github.com/thiagogenez/labflow/services/order-api/internal/order")
+	// reconciliations counts what each reconciliation found, not status
+	// changes: an order another settler wrote first still counts as found.
+	reconciliations = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "order_payment_reconciliations_total",
+		Help: "Reconciliations of pending orders, by what was found: paid, failed, pending, mismatch (an answer that is not the order's payment) or unknown (payment-api gave no usable answer, or the outcome could not be recorded).",
+	}, []string{"outcome"})
+)
 
 // RunReconciler reconciles the pending orders due every interval until ctx
 // ends. Then it starts nothing more and returns once the reconciliations in
@@ -84,24 +94,36 @@ func (s *Service) reconcile(ctx context.Context, o Order) {
 	ctx, span := tracer.Start(propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": o.TraceParent}),
 		"reconcile order payment", trace.WithAttributes(attribute.String("labflow.order_id", o.ID)))
 	defer span.End()
+	outcome, err := s.settle(ctx, o)
+	if err != nil {
+		outcome = outcomeUnknown
+		s.log.WarnContext(ctx, "order not reconciled; it stays pending", "order_id", o.ID, "error", err)
+	}
+	reconciliations.WithLabelValues(outcome).Inc()
+}
+
+// settle reads the order's payment, records what it settles, and returns
+// what it found.
+func (s *Service) settle(ctx context.Context, o Order) (string, error) {
 	res, err := s.payments.Get(ctx, o)
 	if err != nil {
-		s.log.WarnContext(ctx, "payment not read; the order stays pending", "order_id", o.ID, "error", err)
-		return
+		return "", err
 	}
-	if res.Outcome != outcomePaid {
-		return
+	switch res.Outcome {
+	case outcomePaid:
+		eventID, payload, err := placedEvent(ctx, o)
+		if err != nil {
+			return "", err
+		}
+		changed, err := s.store.MarkPaid(ctx, o.ID, eventID, payload)
+		if err != nil {
+			return "", err
+		}
+		if changed {
+			s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
+		}
+	case outcomeMismatch:
+		s.log.ErrorContext(ctx, "payment-api answered a payment that is not the order's; the order stays pending", "order_id", o.ID)
 	}
-	eventID, payload, err := placedEvent(ctx, o)
-	if err != nil {
-		s.log.ErrorContext(ctx, "reconcile order failed", "order_id", o.ID, "error", err)
-		return
-	}
-	changed, err := s.store.MarkPaid(ctx, o.ID, eventID, payload)
-	switch {
-	case err != nil:
-		s.log.ErrorContext(ctx, "record paid order failed", "order_id", o.ID, "error", err)
-	case changed:
-		s.log.InfoContext(ctx, "order paid", "order_id", o.ID, "event_id", eventID)
-	}
+	return res.Outcome, nil
 }
