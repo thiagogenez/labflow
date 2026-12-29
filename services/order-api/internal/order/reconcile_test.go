@@ -504,3 +504,91 @@ func TestPaymentFailedEvent(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcilerSendsTheChargeAgain(t *testing.T) {
+	t.Run("REC-06 payment-api has no record of a young order: the charge is sent again with the order's token, total and currency, keyed by the order ID", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a) // reads answer 404 unless a test says otherwise
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		calls := a.pay.calls()
+		if len(calls) != 2 {
+			t.Fatalf("payment-api saw %d charge requests, want the checkout's and one more", len(calls))
+		}
+		want := payRequest{Key: idempotency.Quote(id), OrderID: id, Token: "tok_test", Amount: orderTotal, Currency: "EUR"}
+		if calls[1] != want {
+			t.Errorf("charge sent again as %+v, want %+v", calls[1], want)
+		}
+	})
+
+	t.Run("REC-07 a charge sent again that succeeds marks the order paid and writes one order.placed in the same transaction", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.answer(paid)
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		if got := a.status(t, id); got != StatusPendingPayment {
+			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
+		}
+		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+		a.at(t, id, 45*time.Second)
+		a.svc.Reconcile(t.Context())
+		placed := a.events(t, id, TypeOrderPlaced)
+		if got := a.status(t, id); got != StatusPaid || len(placed) != 1 {
+			t.Fatalf("the order is %s with %d order.placed events, want paid with 1", got, len(placed))
+		}
+		if err := checkOrderPlaced(placed[0]); err != nil {
+			t.Fatalf("%v\n%s", err, placed[0])
+		}
+	})
+
+	t.Run("REC-08 a charge sent again that is declined fails the order with the decline code and writes one payment_failed event, reason declined, in the same transaction", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		a.pay.answer(declined)
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		if got := a.status(t, id); got != StatusPendingPayment {
+			t.Fatalf("the order is %s although its event could not be written, want pending_payment", got)
+		}
+		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+		a.at(t, id, 45*time.Second)
+		a.svc.Reconcile(t.Context())
+		failed := a.events(t, id, TypeOrderPaymentFailed)
+		if got := a.status(t, id); got != StatusPaymentFailed || len(failed) != 1 {
+			t.Fatalf("the order is %s with %d payment_failed events, want payment_failed with 1", got, len(failed))
+		}
+		if err := checkPaymentFailed(failed[0], id, "declined"); err != nil {
+			t.Fatalf("%v\n%s", err, failed[0])
+		}
+		if n := a.count(t, `SELECT count(*) FROM orders WHERE id = $1 AND decline_code = 'insufficient_funds'`, id); n != 1 {
+			t.Error("the order does not hold the decline code")
+		}
+	})
+
+	// Any answer but a 404 means payment-api knows the order, or may: no charge.
+	for name, read := range map[string]func(string) (int, string){
+		"a pending payment":       payment("pending", orderTotal),
+		"a succeeded payment":     payment("succeeded", orderTotal),
+		"a failed payment":        failedPayment,
+		"a cancelled payment":     cancelledPayment,
+		"another order's payment": payment("succeeded", 1),
+		"a server error":          func(string) (int, string) { return http.StatusInternalServerError, `{"status":500}` },
+		"a 400":                   func(string) (int, string) { return http.StatusBadRequest, `{"status":400}` },
+	} {
+		t.Run("REC-17 no charge is sent after "+name+": only a 404 to the read allows one", func(t *testing.T) {
+			a := newAPI(t)
+			id := pendingOrder(t, a)
+			a.pay.reading(read)
+			a.at(t, id, 15*time.Second)
+			if n := a.svc.Reconcile(t.Context()); n != 1 {
+				t.Fatalf("%d orders reconciled, want 1", n)
+			}
+			if calls := a.pay.calls(); len(calls) != 1 {
+				t.Errorf("payment-api saw %d charge requests, want only the checkout's", len(calls))
+			}
+		})
+	}
+}

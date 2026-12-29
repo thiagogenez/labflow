@@ -108,6 +108,12 @@ func (s *Service) reconcile(ctx context.Context, o Order) {
 // what it found.
 func (s *Service) settle(ctx context.Context, o Order) (string, error) {
 	res, err := s.payments.Get(ctx, o)
+	if err == nil && res.Outcome == outcomeNoRecord {
+		// The checkout's charge never reached payment-api: send it again,
+		// under the order's key. Nothing else allows a charge from here.
+		s.log.InfoContext(ctx, "payment-api has no payment for the order; sending the charge again", "order_id", o.ID)
+		res, err = s.payments.Pay(ctx, o)
+	}
 	if err != nil {
 		return "", err
 	}

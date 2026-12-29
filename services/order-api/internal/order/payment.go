@@ -38,6 +38,9 @@ const (
 	outcomeMismatch = "mismatch"
 	// outcomeCancelled is a payment cancelled at payment-api: the order fails.
 	outcomeCancelled = "cancelled"
+	// outcomeNoRecord is payment-api's 404 to a read: it has no payment for
+	// the order, so the charge never reached it.
+	outcomeNoRecord = "no_record"
 )
 
 var (
@@ -100,7 +103,10 @@ func (p *Payments) Get(ctx context.Context, o Order) (paymentResult, error) {
 	}
 	defer func() { _ = resp.Body.Close() }() // a failed close of a read body loses nothing
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil || len(raw) > maxResponseBytes || resp.StatusCode != http.StatusOK {
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return paymentResult{Outcome: outcomeNoRecord}, nil
+	case err != nil || len(raw) > maxResponseBytes || resp.StatusCode != http.StatusOK:
 		return paymentResult{}, fmt.Errorf("%w: payment-api answered the read with %d", errUnknownOutcome, resp.StatusCode)
 	}
 	return parsePayment(o, raw), nil
