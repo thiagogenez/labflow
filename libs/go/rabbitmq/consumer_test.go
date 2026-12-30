@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"maps"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
@@ -362,6 +364,104 @@ func TestConsumerConnectsAgain(t *testing.T) {
 		send(t, queue, "after")
 		if body, took := receive(t, got), time.Since(began); body != "after" || took < 500*time.Millisecond {
 			t.Fatalf("handled %q %s after its connection was closed; want after, and not before the first wait of 1 s", body, took)
+		}
+	})
+}
+
+// metric reads a series of the process's default registry, or -1 when it is
+// not exported.
+func metric(t *testing.T, name string, labels map[string]string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			got := map[string]string{}
+			for _, l := range m.GetLabel() {
+				got[l.GetName()] = l.GetValue()
+			}
+			if maps.Equal(got, labels) {
+				if c := m.GetCounter(); c != nil {
+					return c.GetValue()
+				}
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
+func TestConsumerCountsWhatBecomesOfEachDelivery(t *testing.T) {
+	queue := testQueue(t)
+	delayedRetry(t, queue, 100, 100, 5)
+	settled := func(outcome string) float64 {
+		return metric(t, "rabbitmq_consumer_deliveries_total", map[string]string{"queue": queue, "outcome": outcome})
+	}
+	holding := func() float64 { return metric(t, "rabbitmq_consumer_holding", map[string]string{"queue": queue}) }
+	// until waits for a condition another goroutine brings about.
+	until := func(what string, met func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !met(); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("after 10 seconds: %s", what)
+			}
+		}
+	}
+	answers := map[string]error{
+		"handled": nil, "unwanted": rabbitmq.Reject("never"), "early": rabbitmq.Later("not yet"),
+		"broken": errors.New("a defect"), "held": rabbitmq.Outage(errors.New("database unreachable")),
+	}
+	var outageOver atomic.Bool
+	seen := make(chan string, 50)
+	handle := func(_ context.Context, body []byte) error {
+		seen <- string(body)
+		if string(body) == "held" && outageOver.Load() {
+			return nil
+		}
+		return answers[string(body)]
+	}
+
+	t.Run("LCO-22 the holding gauge is exported as 0 from the start", func(t *testing.T) {
+		rabbitmq.NewConsumer(rabbitmqtest.URL(t, "admin"), "unused", queue, handle, slog.New(slog.DiscardHandler))
+		if got := holding(); got != 0 {
+			t.Fatalf("rabbitmq_consumer_holding is %v before the consumer runs, want 0", got)
+		}
+	})
+	stop := consume(t, queue, handle)
+	t.Run("LCO-22 an acknowledged delivery counts as acked", func(t *testing.T) {
+		send(t, queue, "handled")
+		until("acked is not 1", func() bool { return settled("acked") == 1 })
+	})
+	t.Run("LCO-22 a rejected delivery counts as dead_lettered", func(t *testing.T) {
+		send(t, queue, "unwanted")
+		until("dead_lettered is not 1", func() bool { return settled("dead_lettered") == 1 })
+	})
+	t.Run("LCO-22 a delivery returned for later and one that failed on a defect each count as failed, every time", func(t *testing.T) {
+		send(t, queue, "early")
+		// The first delivery and 5 more, until the queue's limit dead-letters it.
+		until("failed is not 6", func() bool { return settled("failed") == 6 })
+		send(t, queue, "broken")
+		until("failed is not 12", func() bool { return settled("failed") == 12 })
+	})
+	t.Run("LCO-22 the holding gauge is 1 through an outage and 0 once the handler answers otherwise", func(t *testing.T) {
+		send(t, queue, "held")
+		until("holding is not 1", func() bool { return holding() == 1 })
+		outageOver.Store(true)
+		until("holding is not back to 0", func() bool { return holding() == 0 })
+		until("acked is not 2", func() bool { return settled("acked") == 2 })
+	})
+	t.Run("LCO-22 a delivery given back at a stop counts as returned, and the gauge is 0 again", func(t *testing.T) {
+		outageOver.Store(false)
+		send(t, queue, "held")
+		until("holding is not 1", func() bool { return holding() == 1 })
+		stop()
+		if returned, held := settled("returned"), holding(); returned != 1 || held != 0 {
+			t.Fatalf("returned counted %v times and holding is %v, want 1 and 0", returned, held)
 		}
 	})
 }

@@ -4,10 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strconv"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -37,6 +38,22 @@ type lateChargeRefunded struct {
 		Currency string          `json:"currency"`
 	} `json:"data"`
 }
+
+// lateChargeRefunds counts the events handled, not the refunds recorded: an
+// outage or a defect is no outcome, and shows in the consumer's own metrics.
+var lateChargeRefunds = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "order_late_charge_refunds_total",
+	Help: "Late-charge refund events handled, by outcome: recorded, duplicate (already recorded), waiting (the order is still pending), rejected (can never be applied; dead-lettered) or expired (older than 7 days).",
+}, []string{"outcome"})
+
+// The outcomes of a late-charge refund event.
+const (
+	refundOutcomeRecorded  = "recorded"
+	refundOutcomeDuplicate = "duplicate"
+	refundOutcomeWaiting   = "waiting"
+	refundOutcomeRejected  = "rejected"
+	refundOutcomeExpired   = "expired"
+)
 
 const (
 	// maxEventAge is how long after its time an event is still processed
@@ -100,11 +117,13 @@ func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 	fields := []any{"event_id", e.ID, "event_type", e.Type, "subject", e.Subject}
 	amount, refundedAt, reason := e.check(unreadable)
 	if reason != "" {
+		lateChargeRefunds.WithLabelValues(refundOutcomeRejected).Inc()
 		s.log.WarnContext(ctx, "late charge refund rejected", append(fields, "reason", reason)...)
 		return rabbitmq.Reject(reason)
 	}
 	// Processing ends 7 days after the event's time (D64).
 	if s.now().Sub(refundedAt) > maxEventAge {
+		lateChargeRefunds.WithLabelValues(refundOutcomeExpired).Inc()
 		s.log.WarnContext(ctx, "skipped an event older than 7 days", fields...)
 		return nil
 	}
@@ -119,20 +138,23 @@ func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 	}
 	switch verdict {
 	case refundRecorded:
+		lateChargeRefunds.WithLabelValues(refundOutcomeRecorded).Inc()
 		s.log.InfoContext(ctx, "late charge refund recorded", append(fields, "relayed_event_id", relayed)...)
 		return nil
 	case refundDuplicate:
+		lateChargeRefunds.WithLabelValues(refundOutcomeDuplicate).Inc()
 		s.log.InfoContext(ctx, "late charge refund already recorded", fields...)
 		return nil
 	case refundPending:
 		// The order's failure is not recorded yet: the queue's policy brings
 		// the event back, after a minute at first.
+		lateChargeRefunds.WithLabelValues(refundOutcomeWaiting).Inc()
 		s.log.InfoContext(ctx, "late charge refund waits for its order to fail", fields...)
 		return rabbitmq.Later("the order is still pending")
-	case refundRefused:
+	default: // refundRefused
 		const reason = "the refund is not this order's: no such order, one that is paid or failed by a decline, or another amount"
+		lateChargeRefunds.WithLabelValues(refundOutcomeRejected).Inc()
 		s.log.WarnContext(ctx, "late charge refund rejected", append(fields, "reason", reason)...)
 		return rabbitmq.Reject(reason)
 	}
-	return fmt.Errorf("the refund of event %s was not recorded", e.ID)
 }

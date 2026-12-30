@@ -74,6 +74,9 @@ func NewService(store *Store, payments *Payments, quotes *ShippingQuotes, rates 
 	for _, outcome := range []string{outcomePaid, outcomeFailed, outcomePending, outcomeMismatch, outcomeUnknown} {
 		reconciliations.WithLabelValues(outcome)
 	}
+	for _, outcome := range []string{refundOutcomeRecorded, refundOutcomeDuplicate, refundOutcomeWaiting, refundOutcomeRejected, refundOutcomeExpired} {
+		lateChargeRefunds.WithLabelValues(outcome)
+	}
 	return &Service{store: store, payments: payments, quotes: quotes, rates: rates, giveUpAfter: giveUpAfter, log: log, now: time.Now}
 }
 

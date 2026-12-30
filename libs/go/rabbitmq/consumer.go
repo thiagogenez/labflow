@@ -7,7 +7,30 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	amqp "github.com/rabbitmq/amqp091-go"
+)
+
+// The consumer's metrics have the names and meanings of the Python
+// consumer's (libs/python), so one dashboard and one alert rule serve both.
+var (
+	settledDeliveries = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "rabbitmq_consumer_deliveries_total",
+		Help: "Deliveries settled, by queue and outcome: acked, dead_lettered (rejected as unprocessable), failed (rejected back to the queue, counting towards its delivery limit) or returned (on a graceful stop).",
+	}, []string{"queue", "outcome"})
+	holdingMessage = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "rabbitmq_consumer_holding",
+		Help: "1 while the consumer holds a message through a dependency's outage, else 0.",
+	}, []string{"queue"})
+)
+
+// What became of a delivery, as rabbitmq_consumer_deliveries_total labels it.
+const (
+	outcomeAcked        = "acked"
+	outcomeDeadLettered = "dead_lettered"
+	outcomeFailed       = "failed"
+	outcomeReturned     = "returned"
 )
 
 const (
@@ -54,6 +77,7 @@ type Consumer struct {
 // NewConsumer returns a consumer of the queue; Run starts it. name labels
 // the connection in RabbitMQ's management UI.
 func NewConsumer(url, name, queue string, handle Handler, log *slog.Logger) *Consumer {
+	holdingMessage.WithLabelValues(queue).Set(0) // exported before the first outage
 	return &Consumer{url: url, name: name, queue: queue, handle: handle, log: log}
 }
 
@@ -118,7 +142,7 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 			if ctx.Err() != nil {
 				// Both were ready, and select took the delivery: no new
 				// message is handled once a stop was asked.
-				c.settled(ctx, d.Nack(false, true))
+				c.settled(ctx, outcomeReturned, d.Nack(false, true))
 				c.stop(ctx, ch, deliveries)
 				return true, nil
 			}
@@ -140,7 +164,7 @@ func (c *Consumer) stop(ctx context.Context, ch *amqp.Channel, deliveries <-chan
 			return // the channel is gone
 		}
 		for d := range deliveries {
-			c.settled(ctx, d.Nack(false, true))
+			c.settled(ctx, outcomeReturned, d.Nack(false, true))
 		}
 	}()
 	select {
@@ -155,6 +179,8 @@ func (c *Consumer) stop(ctx context.Context, ch *amqp.Channel, deliveries <-chan
 // with ctx, so work in progress at a stop finishes on its own within
 // handleTimeout.
 func (c *Consumer) settle(ctx context.Context, d amqp.Delivery, lost <-chan *amqp.Error) {
+	holding := holdingMessage.WithLabelValues(c.queue)
+	defer holding.Set(0)
 	var err error
 	for wait := minBackoff; ; wait = nextBackoff(wait) {
 		handling, cancel := context.WithTimeout(context.WithoutCancel(ctx), handleTimeout)
@@ -163,6 +189,7 @@ func (c *Consumer) settle(ctx context.Context, d amqp.Delivery, lost <-chan *amq
 		if !errors.Is(err, ErrOutage) {
 			break
 		}
+		holding.Set(1)
 		c.log.WarnContext(ctx, "holding a message through an outage", "queue", c.queue, "retry_in_seconds", wait.Seconds(), "reason", err)
 		select {
 		case <-time.After(wait):
@@ -173,34 +200,36 @@ func (c *Consumer) settle(ctx context.Context, d amqp.Delivery, lost <-chan *amq
 		case <-ctx.Done():
 			// Stopping: back to the queue, which basic.nack does not count
 			// as a failed delivery.
-			c.settled(ctx, d.Nack(false, true))
+			c.settled(ctx, outcomeReturned, d.Nack(false, true))
 			return
 		}
 	}
 	switch {
 	case err == nil:
-		err = d.Ack(false)
+		c.settled(ctx, outcomeAcked, d.Ack(false))
 	case errors.Is(err, ErrReject):
 		c.log.WarnContext(ctx, "rejected a message", "queue", c.queue, "reason", err)
-		err = d.Reject(false)
+		c.settled(ctx, outcomeDeadLettered, d.Reject(false))
 	case errors.Is(err, ErrLater):
 		// basic.reject, not basic.nack: RabbitMQ applies a queue's delayed
 		// retry and delivery limit to failed deliveries only.
 		c.log.InfoContext(ctx, "returned a message for a later delivery", "queue", c.queue, "reason", err)
-		err = d.Reject(true)
+		c.settled(ctx, outcomeFailed, d.Reject(true))
 	default:
 		c.log.ErrorContext(ctx, "failed to process a message", "queue", c.queue, "error", err)
-		err = d.Reject(true)
+		c.settled(ctx, outcomeFailed, d.Reject(true))
 	}
-	c.settled(ctx, err)
 }
 
-// settled logs a delivery the broker could not be told about: the channel is
-// gone, and the broker returns the message itself.
-func (c *Consumer) settled(ctx context.Context, err error) {
+// settled counts a delivery the broker was told about. One it could not be
+// told about is only logged: the channel is gone, and the broker returns the
+// message itself.
+func (c *Consumer) settled(ctx context.Context, outcome string, err error) {
 	if err != nil {
 		c.log.WarnContext(ctx, "could not settle a message", "queue", c.queue, "error", err)
+		return
 	}
+	settledDeliveries.WithLabelValues(c.queue, outcome).Inc()
 }
 
 // ErrReject marks a handler's answer that the message can never be

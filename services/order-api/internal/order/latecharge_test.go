@@ -1,9 +1,11 @@
 package order
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"reflect"
@@ -13,7 +15,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/thiagogenez/labflow/libs/go/logging"
 	"github.com/thiagogenez/labflow/libs/go/outbox"
 	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
 )
@@ -427,6 +431,87 @@ func TestLateChargeRefundThroughAnOutageOrADefect(t *testing.T) {
 		}
 		if amount, _ := a.recordedRefund(t, id); amount != nil {
 			t.Fatal("the refund is recorded although its event could not be built")
+		}
+	})
+}
+
+// refunds reads order_late_charge_refunds_total for an outcome.
+func refunds(outcome string) float64 {
+	return testutil.ToFloat64(lateChargeRefunds.WithLabelValues(outcome))
+}
+
+func TestLateChargeRefundsAreCountedAndLogged(t *testing.T) {
+	outcomes := []string{"recorded", "duplicate", "waiting", "rejected", "expired"}
+	t.Run("LCO-21 every outcome is exported from the start, as 0 before it first happens", func(t *testing.T) {
+		newAPI(t)
+		if n := testutil.CollectAndCount(lateChargeRefunds); n != len(outcomes) {
+			t.Fatalf("order_late_charge_refunds_total exports %d series, want the %d outcomes", n, len(outcomes))
+		}
+	})
+
+	// One event of each outcome, in turn, on a service that logs as order-api
+	// does.
+	a := newAPI(t)
+	var logged bytes.Buffer
+	a.svc.log = logging.New(&logged, "order-api", slog.LevelInfo)
+	failed, pending := failedOrder(t, a), pendingOrder(t, a)
+	old := func(e, _ map[string]any) {
+		e["time"] = a.clock.now().Add(-8 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	}
+	recorded := refundEvent(t, a, failed, nil)
+	const trace = "4bf92f3577b34da6a3ce929d0e0e4736" // the example's
+	for _, step := range []struct {
+		outcome string
+		body    []byte
+	}{
+		{"recorded", recorded},
+		{"duplicate", recorded},
+		{"waiting", refundEvent(t, a, pending, nil)},
+		{"rejected", refundEvent(t, a, uuid.Must(uuid.NewV7()).String(), nil)},                       // no such order
+		{"rejected", refundEvent(t, a, failed, func(_, d map[string]any) { d["amount"] = "13240" })}, // unreadable amount
+		{"expired", refundEvent(t, a, failed, old)},
+	} {
+		before, lines := refunds(step.outcome), strings.Count(logged.String(), "\n")
+		_ = a.svc.HandleEvent(t.Context(), step.body) // the answers are other criteria's
+		t.Run("LCO-21 an event that is "+step.outcome+" is counted once under that outcome", func(t *testing.T) {
+			if got := refunds(step.outcome) - before; got != 1 {
+				t.Fatalf("%s counted %v times, want 1", step.outcome, got)
+			}
+		})
+		t.Run("LCO-23 an event that is "+step.outcome+" is logged with its ID, type, subject and trace ID", func(t *testing.T) {
+			var event struct{ ID, Type, Subject string }
+			if err := json.Unmarshal(step.body, &event); err != nil {
+				t.Fatal(err)
+			}
+			var line struct {
+				EventID   string `json:"event_id"`
+				EventType string `json:"event_type"`
+				Subject   string `json:"subject"`
+				TraceID   string `json:"trace_id"`
+			}
+			added := strings.Split(strings.TrimSpace(logged.String()), "\n")[lines:]
+			if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil ||
+				line.EventID != event.ID || line.EventType != event.Type || line.Subject != event.Subject || line.TraceID != trace {
+				t.Fatalf("logged %q; want one line with event %s, type %s, subject %s and trace %s", added, event.ID, event.Type, event.Subject, trace)
+			}
+		})
+	}
+	t.Run("LCO-23 no line holds the event's data or the customer's", func(t *testing.T) {
+		for _, data := range []string{"13240", "EUR", "ada@example.com", "Ada", `"data"`} {
+			if strings.Contains(logged.String(), data) {
+				t.Errorf("the log holds %q:\n%s", data, logged.String())
+			}
+		}
+	})
+	t.Run("LCO-23 a body that is no event is logged once, with a trace ID of its own", func(t *testing.T) {
+		lines := strings.Count(logged.String(), "\n")
+		_ = a.svc.HandleEvent(t.Context(), []byte("not json"))
+		added := strings.Split(strings.TrimSpace(logged.String()), "\n")[lines:]
+		var line struct {
+			TraceID string `json:"trace_id"`
+		}
+		if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil || len(line.TraceID) != 32 || line.TraceID == trace {
+			t.Fatalf("logged %q; want one line with a trace ID of its own", added)
 		}
 	})
 }
