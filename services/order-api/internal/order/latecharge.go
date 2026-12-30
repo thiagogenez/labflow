@@ -6,6 +6,12 @@ import (
 	"fmt"
 	"strconv"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/thiagogenez/labflow/libs/go/outbox"
 )
 
 // TypePaymentLateChargeRefunded is the CloudEvents type of payment-api's
@@ -17,11 +23,12 @@ const TypePaymentLateChargeRefunded = "labflow.payment.late_charge_refunded.v1"
 // raw, so that only a JSON integer is taken for one: a fraction, an exponent
 // or a number in a string is never rounded or converted.
 type lateChargeRefunded struct {
-	ID      string `json:"id"`
-	Type    string `json:"type"`
-	Subject string `json:"subject"`
-	Time    string `json:"time"`
-	Data    struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	Subject     string `json:"subject"`
+	Time        string `json:"time"`
+	TraceParent string `json:"traceparent"`
+	Data        struct {
 		OrderID  string          `json:"order_id"`
 		Amount   json.RawMessage `json:"amount"`
 		Currency string          `json:"currency"`
@@ -29,11 +36,20 @@ type lateChargeRefunded struct {
 }
 
 // HandleEvent handles one message of order-api's queue: payment-api's event
-// for a refunded late charge, which it records on the order.
+// for a refunded late charge. It records the refund on the order and writes
+// order-api's own event of it, which carries the customer's contact. It runs
+// as a child of the event's trace context (D61), so the event it writes
+// continues that trace; an event without one starts a trace of its own.
 func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 	var e lateChargeRefunded
-	if err := json.Unmarshal(body, &e); err != nil {
-		return fmt.Errorf("unreadable event: %w", err)
+	unreadable := json.Unmarshal(body, &e)
+	ctx, span := tracer.Start(propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": e.TraceParent}),
+		"process order-api", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(
+			attribute.String("messaging.system", "rabbitmq"), attribute.String("messaging.operation.type", "process"),
+			attribute.String("messaging.message.id", e.ID), attribute.String("cloudevents.event_type", e.Type)))
+	defer span.End()
+	if unreadable != nil {
+		return fmt.Errorf("unreadable event: %w", unreadable)
 	}
 	amount, err := strconv.ParseInt(string(e.Data.Amount), 10, 64)
 	if err != nil {
@@ -43,13 +59,23 @@ func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 	if err != nil {
 		return fmt.Errorf("event %s has no time", e.ID)
 	}
-	verdict, err := s.store.RecordLateChargeRefund(ctx, e.Data.OrderID, amount, refundedAt)
+	var relayed string
+	verdict, err := s.store.RecordLateChargeRefund(ctx, e.Data.OrderID, amount, refundedAt, func(c Customer) (outbox.Event, error) {
+		id, payload, err := lateChargeRefundedEvent(ctx, e.Data.OrderID, c, amount)
+		relayed = id
+		return outbox.Event{ID: id, Topic: outboxTopic, AggregateID: e.Data.OrderID, Type: TypeOrderLateChargeRefunded, Payload: payload}, err
+	})
 	if err != nil {
 		return err
 	}
-	if verdict != refundRecorded {
-		return fmt.Errorf("the refund of event %s was not recorded", e.ID)
+	fields := []any{"event_id", e.ID, "event_type", e.Type, "subject", e.Subject}
+	switch verdict {
+	case refundRecorded:
+		s.log.InfoContext(ctx, "late charge refund recorded", append(fields, "relayed_event_id", relayed)...)
+		return nil
+	case refundDuplicate:
+		s.log.InfoContext(ctx, "late charge refund already recorded", fields...)
+		return nil
 	}
-	s.log.InfoContext(ctx, "late charge refund recorded", "event_id", e.ID, "event_type", e.Type, "subject", e.Subject)
-	return nil
+	return fmt.Errorf("the refund of event %s was not recorded", e.ID)
 }

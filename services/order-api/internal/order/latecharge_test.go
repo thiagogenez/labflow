@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,4 +141,108 @@ func TestLateChargeRefundIsRecordedOnlyOnItsOrder(t *testing.T) {
 			}
 		})
 	}
+}
+
+// relayed returns the order's order.late_charge_refunded events in the
+// outbox.
+func (a *testAPI) relayed(t *testing.T, orderID string) [][]byte {
+	t.Helper()
+	return a.events(t, orderID, TypeOrderLateChargeRefunded)
+}
+
+func TestLateChargeRefundIsRelayedOnce(t *testing.T) {
+	t.Run("LCO-03 a recorded refund writes one order.late_charge_refunded with the customer's contact, in the same transaction", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		body := refundEvent(t, a, id, nil)
+		// With no outbox to write the event to, the refund is not recorded
+		// either: the two are one transaction.
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+		if err := a.svc.HandleEvent(t.Context(), body); err == nil {
+			t.Fatal("HandleEvent succeeded although the event could not be written")
+		}
+		if amount, at := a.recordedRefund(t, id); amount != nil || at != nil {
+			t.Fatalf("the refund is recorded (%v at %v) although its event could not be written", amount, at)
+		}
+		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+		if err := a.svc.HandleEvent(t.Context(), body); err != nil {
+			t.Fatalf("HandleEvent with the outbox back: %v", err)
+		}
+		events := a.relayed(t, id)
+		if amount, _ := a.recordedRefund(t, id); amount == nil || len(events) != 1 {
+			t.Fatalf("refund recorded: %t, with %d events; want it recorded with 1", amount != nil, len(events))
+		}
+		err := checkOrderEvent(events[0], TypeOrderLateChargeRefunded, id, map[string]any{
+			"order_id": id, "customer": map[string]any{"email": "ada@example.com", "first_name": "Ada"},
+			"amount": float64(orderTotal), "currency": "EUR",
+		})
+		if err != nil {
+			t.Fatalf("%v\n%s", err, events[0])
+		}
+	})
+
+	t.Run("LCO-17 the event written continues the trace of the payment event", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		const trace, parent = "4bf92f3577b34da6a3ce929d0e0e4736", "7a085853722dc6d2"
+		body := refundEvent(t, a, id, func(e, _ map[string]any) { e["traceparent"] = "00-" + trace + "-" + parent + "-01" })
+		if err := a.svc.HandleEvent(t.Context(), body); err != nil {
+			t.Fatal(err)
+		}
+		var written struct {
+			TraceParent string `json:"traceparent"`
+		}
+		if err := json.Unmarshal(a.relayed(t, id)[0], &written); err != nil {
+			t.Fatal(err)
+		}
+		parts := strings.Split(written.TraceParent, "-")
+		if len(parts) != 4 || parts[1] != trace || parts[2] == parent {
+			t.Fatalf("the event's traceparent is %q, want trace %s and a span of its own", written.TraceParent, trace)
+		}
+	})
+
+	t.Run("LCO-07 the refund arriving again, under the same event ID or another, changes nothing and writes no event", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		first := refundEvent(t, a, id, nil)
+		if err := a.svc.HandleEvent(t.Context(), first); err != nil {
+			t.Fatal(err)
+		}
+		amount, at := a.recordedRefund(t, id)
+		later := func(e, _ map[string]any) { e["time"] = a.clock.now().UTC().Format("2006-01-02T15:04:05.000Z") }
+		for name, again := range map[string][]byte{"the same event": first, "another event": refundEvent(t, a, id, later)} {
+			if err := a.svc.HandleEvent(t.Context(), again); err != nil {
+				t.Errorf("%s again: %v, want it acknowledged", name, err)
+			}
+		}
+		amountNow, atNow := a.recordedRefund(t, id)
+		if *amountNow != *amount || !atNow.Equal(*at) || len(a.relayed(t, id)) != 1 || a.status(t, id) != StatusPaymentFailed {
+			t.Fatalf("after two repeats: %d at %s with %d events on an order %s; want %d at %s, 1 event, payment_failed",
+				*amountNow, atNow, len(a.relayed(t, id)), a.status(t, id), *amount, at)
+		}
+	})
+
+	t.Run("LCO-08 replicas handling the same event at once record one refund and write one event", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		body := refundEvent(t, a, id, nil)
+		const replicas = 8
+		start := make(chan struct{})
+		errs := make(chan error, replicas)
+		for range replicas {
+			go func() {
+				<-start
+				errs <- a.svc.HandleEvent(context.Background(), body)
+			}()
+		}
+		close(start)
+		for range replicas {
+			if err := <-errs; err != nil {
+				t.Errorf("a replica answered %v, want every one to acknowledge", err)
+			}
+		}
+		if amount, _ := a.recordedRefund(t, id); amount == nil || len(a.relayed(t, id)) != 1 {
+			t.Fatalf("refund recorded: %t, with %d events; want one refund and 1 event", amount != nil, len(a.relayed(t, id)))
+		}
+	})
 }

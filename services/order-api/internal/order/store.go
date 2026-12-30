@@ -289,16 +289,20 @@ const (
 // RecordLateChargeRefund records, on an order that failed for lack of a
 // payment confirmation, that the charge its provider made after all was
 // refunded: the amount, which must be the order's total, and when (D50,
-// D51). It decides under the order's row lock, so replicas handling the same
-// event take turns, and it never touches the order's status.
-func (s *Store) RecordLateChargeRefund(ctx context.Context, orderID string, amount int64, refundedAt time.Time) (refundVerdict, error) {
+// D51). In the same transaction it writes to the outbox the event that
+// event builds for the order's customer, so one refund is one event. It
+// decides under the order's row lock, so replicas handling the same event
+// take turns, and it never touches the order's status.
+func (s *Store) RecordLateChargeRefund(ctx context.Context, orderID string, amount int64, refundedAt time.Time,
+	event func(Customer) (outbox.Event, error)) (refundVerdict, error) {
 	verdict := refundRefused
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var status, declineCode string
 		var total int64
 		var recorded bool
-		err := tx.QueryRow(ctx, `SELECT status, coalesce(decline_code, ''), gross_total, late_charge_refunded_at IS NOT NULL
-			FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&status, &declineCode, &total, &recorded)
+		var customer Customer
+		err := tx.QueryRow(ctx, `SELECT status, coalesce(decline_code, ''), gross_total, late_charge_refunded_at IS NOT NULL, email, first_name
+			FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&status, &declineCode, &total, &recorded, &customer.Email, &customer.FirstName)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return nil
@@ -315,6 +319,13 @@ func (s *Store) RecordLateChargeRefund(ctx context.Context, orderID string, amou
 		}
 		if _, err := tx.Exec(ctx, `UPDATE orders SET late_charge_refund_amount = $2, late_charge_refunded_at = $3, updated_at = now()
 			WHERE id = $1`, orderID, amount, refundedAt); err != nil {
+			return err
+		}
+		e, err := event(customer)
+		if err != nil {
+			return err
+		}
+		if err := outbox.Write(ctx, tx, e); err != nil {
 			return err
 		}
 		verdict = refundRecorded

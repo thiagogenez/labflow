@@ -359,9 +359,19 @@ func cancelledPayment(orderID string) (int, string) {
 // checkPaymentFailed checks an order.payment_failed against its schema, with
 // format assertion, and against the order it is about.
 func checkPaymentFailed(payload []byte, orderID, reason string) error {
+	return checkOrderEvent(payload, TypeOrderPaymentFailed, orderID, map[string]any{
+		"order_id": orderID, "customer": map[string]any{"email": "ada@example.com", "first_name": "Ada"},
+		"gross_amount": float64(orderTotal), "currency": "EUR", "reason": reason,
+	})
+}
+
+// checkOrderEvent checks one of order-api's events against the schema of its
+// type, with format assertion, and that it comes from order-api, is about
+// the order in its subject too, and carries exactly the data wanted.
+func checkOrderEvent(payload []byte, typ, orderID string, want map[string]any) error {
 	c := jsonschema.NewCompiler()
 	c.AssertFormat()
-	schema, err := c.Compile("../../../../contracts/events/labflow.order.payment_failed.v1.schema.json")
+	schema, err := c.Compile("../../../../contracts/events/" + typ + ".schema.json")
 	if err != nil {
 		return err
 	}
@@ -370,7 +380,7 @@ func checkPaymentFailed(payload []byte, orderID, reason string) error {
 		return err
 	}
 	if err := schema.Validate(doc); err != nil {
-		return fmt.Errorf("order.payment_failed does not match its schema: %w", err)
+		return fmt.Errorf("%s does not match its schema: %w", typ, err)
 	}
 	var e struct {
 		Source  string         `json:"source"`
@@ -381,13 +391,9 @@ func checkPaymentFailed(payload []byte, orderID, reason string) error {
 	if err := json.Unmarshal(payload, &e); err != nil {
 		return err
 	}
-	want := map[string]any{
-		"order_id": orderID, "customer": map[string]any{"email": "ada@example.com", "first_name": "Ada"},
-		"gross_amount": float64(orderTotal), "currency": "EUR", "reason": reason,
-	}
-	if e.Source != "/order-api" || e.Type != TypeOrderPaymentFailed || e.Subject != orderID || !reflect.DeepEqual(e.Data, want) {
+	if e.Source != "/order-api" || e.Type != typ || e.Subject != orderID || !reflect.DeepEqual(e.Data, want) {
 		return fmt.Errorf("event %s %s about %s with data %v; want /order-api %s about %s with data %v",
-			e.Source, e.Type, e.Subject, e.Data, TypeOrderPaymentFailed, orderID, want)
+			e.Source, e.Type, e.Subject, e.Data, typ, orderID, want)
 	}
 	return nil
 }
