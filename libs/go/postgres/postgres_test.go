@@ -149,4 +149,15 @@ func TestUnavailable(t *testing.T) {
 			t.Errorf("with nothing listening: Unavailable(%v) = false, want true", err)
 		}
 	})
+	t.Run("LCO-18 a row that cannot be read into its destination is a defect, not an outage", func(t *testing.T) {
+		pool, err := postgres.Connect(t.Context(), pgtest.NewDSN(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		var n int
+		if err := pool.QueryRow(t.Context(), `SELECT 'abc'`).Scan(&n); err == nil || postgres.Unavailable(err) {
+			t.Errorf("Unavailable(%v) = true, want false: every retry would fail alike", err)
+		}
+	})
 }

@@ -12,12 +12,14 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-// The consumer's metrics have the names and meanings of the Python
-// consumer's (libs/python), so one dashboard and one alert rule serve both.
+// The consumer's metrics have the names of the Python consumer's
+// (libs/python). The gauge means the same in both, so one alert rule on a
+// held message serves both; "failed" here also counts a message a handler
+// returned for later, which the Python consumer has no answer for.
 var (
 	settledDeliveries = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "rabbitmq_consumer_deliveries_total",
-		Help: "Deliveries settled, by queue and outcome: acked, dead_lettered (rejected as unprocessable), failed (rejected back to the queue, counting towards its delivery limit) or returned (on a graceful stop).",
+		Help: "Deliveries settled, by queue and outcome: acked, dead_lettered (rejected as unprocessable), failed (rejected back to the queue, counting towards its delivery limit: a defect, or a message returned for later) or returned (on a graceful stop).",
 	}, []string{"queue", "outcome"})
 	holdingMessage = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "rabbitmq_consumer_holding",
@@ -54,15 +56,38 @@ const (
 // becomes of the message:
 //
 //   - nil: it is acknowledged;
-//   - Reject: it can never be processed, and goes to the dead-letter queue;
-//   - Later: it cannot be processed yet, and goes back to its queue as a
-//     failed delivery, for the queue's policy to deliver again;
-//   - Outage: a dependency is unavailable, so the consumer keeps the message
-//     and calls the handler again after waits that grow from 1 to 30
-//     seconds, which uses up no delivery;
-//   - any other error: a defect, and it goes back as a failed delivery too,
-//     which counts towards the queue's delivery limit.
+//   - Reject: it can never be processed, such as one that cannot be read, and
+//     goes to the dead-letter queue;
+//   - Later: it cannot be processed yet, such as an event that arrived before
+//     what it depends on. It goes back to its queue as a failed delivery, and
+//     the consumer takes the next message; when it comes back, and after how
+//     many returns it is dead-lettered, is the queue's policy (delayed retry
+//     and delivery limit), which RabbitMQ applies to failed deliveries only;
+//   - Outage: something the handler depends on, such as its database, cannot
+//     be reached. The message is not at fault, so the consumer keeps it and
+//     calls the handler again after waits that grow from 1 to 30 seconds,
+//     which uses up no delivery;
+//   - any other error: a defect, and it goes back as a failed delivery too.
+//
+// The handler's context does not end when the consumer is told to stop, so
+// work in progress finishes on its own, within 15 seconds.
 type Handler func(ctx context.Context, body []byte) error
+
+// The answers of a Handler, for errors.Is.
+var (
+	ErrReject = errors.New("message rejected")
+	ErrLater  = errors.New("message returned for a later delivery")
+	ErrOutage = errors.New("dependency unavailable")
+)
+
+// Reject is a Handler's answer for a message that can never be processed.
+func Reject(reason string) error { return fmt.Errorf("%w: %s", ErrReject, reason) }
+
+// Later is a Handler's answer for a message that cannot be processed yet.
+func Later(reason string) error { return fmt.Errorf("%w: %s", ErrLater, reason) }
+
+// Outage is a Handler's answer when something it depends on is unavailable.
+func Outage(err error) error { return fmt.Errorf("%w: %w", ErrOutage, err) }
 
 // Consumer consumes one queue, one message at a time, on a connection of its
 // own.
@@ -77,7 +102,12 @@ type Consumer struct {
 // NewConsumer returns a consumer of the queue; Run starts it. name labels
 // the connection in RabbitMQ's management UI.
 func NewConsumer(url, name, queue string, handle Handler, log *slog.Logger) *Consumer {
-	holdingMessage.WithLabelValues(queue).Set(0) // exported before the first outage
+	// Every series is exported as 0 before it first counts, so an alert on
+	// its increase sees the first one too.
+	holdingMessage.WithLabelValues(queue).Set(0)
+	for _, outcome := range []string{outcomeAcked, outcomeDeadLettered, outcomeFailed, outcomeReturned} {
+		settledDeliveries.WithLabelValues(queue, outcome)
+	}
 	return &Consumer{url: url, name: name, queue: queue, handle: handle, log: log}
 }
 
@@ -96,15 +126,24 @@ func (c *Consumer) Run(ctx context.Context) {
 			wait = minBackoff
 		}
 		c.log.WarnContext(ctx, "no RabbitMQ subscription; connecting again", "queue", c.queue, "retry_in_seconds", wait.Seconds(), "error", err)
-		select {
-		case <-ctx.Done():
+		if !pause(ctx, wait) {
 			return
-		case <-time.After(wait):
 		}
 	}
 }
 
 func nextBackoff(wait time.Duration) time.Duration { return min(2*wait, maxBackoff) }
+
+// pause waits d and reports whether the consumer goes on: not once ctx has
+// ended, also when it ended just as the wait did, since select may notice
+// either first.
+func pause(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+	return ctx.Err() == nil
+}
 
 // consume subscribes and settles deliveries until ctx ends. It reports
 // whether the subscription was in place, and why it ended otherwise.
@@ -115,12 +154,13 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("connect to rabbitmq: %w", err)
 	}
-	defer func() { _ = conn.Close() }() // nothing is left to recover from a failed close
+	// A broker that has stopped answering gets closeTimeout to confirm the
+	// close; nothing is left to recover from a failed one.
+	defer func() { _ = conn.CloseDeadline(time.Now().Add(closeTimeout)) }()
 	ch, err := conn.Channel()
 	if err != nil {
 		return false, err
 	}
-	lost := ch.NotifyClose(make(chan *amqp.Error, 1))
 	// One unacknowledged delivery at a time.
 	if err := ch.Qos(1, 0, false); err != nil {
 		return false, err
@@ -146,7 +186,7 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 				c.stop(ctx, ch, deliveries)
 				return true, nil
 			}
-			c.settle(ctx, d, lost)
+			c.settle(ctx, d)
 		}
 	}
 }
@@ -155,7 +195,8 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 // to send nothing more, and what it had already sent goes back with
 // basic.nack, which it does not count. A connection closed with a delivery
 // unacknowledged would count that delivery as failed. A broker that does not
-// answer is given closeTimeout; it then returns the deliveries itself.
+// answer is given closeTimeout, and returns the deliveries itself once the
+// connection is closed.
 func (c *Consumer) stop(ctx context.Context, ch *amqp.Channel, deliveries <-chan amqp.Delivery) {
 	done := make(chan struct{})
 	go func() {
@@ -175,10 +216,8 @@ func (c *Consumer) stop(ctx context.Context, ch *amqp.Channel, deliveries <-chan
 }
 
 // settle calls the handler, again and again through an outage, and tells the
-// broker what became of the delivery. The handler's context does not end
-// with ctx, so work in progress at a stop finishes on its own within
-// handleTimeout.
-func (c *Consumer) settle(ctx context.Context, d amqp.Delivery, lost <-chan *amqp.Error) {
+// broker what became of the delivery.
+func (c *Consumer) settle(ctx context.Context, d amqp.Delivery) {
 	holding := holdingMessage.WithLabelValues(c.queue)
 	defer holding.Set(0)
 	var err error
@@ -191,13 +230,7 @@ func (c *Consumer) settle(ctx context.Context, d amqp.Delivery, lost <-chan *amq
 		}
 		holding.Set(1)
 		c.log.WarnContext(ctx, "holding a message through an outage", "queue", c.queue, "retry_in_seconds", wait.Seconds(), "reason", err)
-		select {
-		case <-time.After(wait):
-		case reason := <-lost:
-			// The broker has taken the message back already.
-			c.log.WarnContext(ctx, "lost the subscription while holding a message", "queue", c.queue, "error", reason)
-			return
-		case <-ctx.Done():
+		if !pause(ctx, wait) {
 			// Stopping: back to the queue, which basic.nack does not count
 			// as a failed delivery.
 			c.settled(ctx, outcomeReturned, d.Nack(false, true))
@@ -211,8 +244,7 @@ func (c *Consumer) settle(ctx context.Context, d amqp.Delivery, lost <-chan *amq
 		c.log.WarnContext(ctx, "rejected a message", "queue", c.queue, "reason", err)
 		c.settled(ctx, outcomeDeadLettered, d.Reject(false))
 	case errors.Is(err, ErrLater):
-		// basic.reject, not basic.nack: RabbitMQ applies a queue's delayed
-		// retry and delivery limit to failed deliveries only.
+		// basic.reject, not basic.nack, so that the broker counts it.
 		c.log.InfoContext(ctx, "returned a message for a later delivery", "queue", c.queue, "reason", err)
 		c.settled(ctx, outcomeFailed, d.Reject(true))
 	default:
@@ -231,32 +263,3 @@ func (c *Consumer) settled(ctx context.Context, outcome string, err error) {
 	}
 	settledDeliveries.WithLabelValues(c.queue, outcome).Inc()
 }
-
-// ErrReject marks a handler's answer that the message can never be
-// processed.
-var ErrReject = errors.New("message rejected")
-
-// Reject is a handler's answer for a message that can never be processed,
-// such as one that cannot be read: the consumer rejects it, and the queue's
-// policy sends it to the dead-letter queue.
-func Reject(reason string) error { return fmt.Errorf("%w: %s", ErrReject, reason) }
-
-// ErrLater marks a handler's answer that the message cannot be processed
-// yet.
-var ErrLater = errors.New("message returned for a later delivery")
-
-// Later is a handler's answer for a message that cannot be processed yet,
-// such as an event that arrived before what it depends on. The consumer
-// returns it as a failed delivery and takes the next message; when it comes
-// back, and after how many returns it is dead-lettered, is the queue's
-// policy (delayed retry and delivery limit), which RabbitMQ applies to
-// failed deliveries only.
-func Later(reason string) error { return fmt.Errorf("%w: %s", ErrLater, reason) }
-
-// ErrOutage marks a handler's answer that a dependency is unavailable.
-var ErrOutage = errors.New("dependency unavailable")
-
-// Outage is a handler's answer when something it depends on, such as its
-// database, cannot be reached: the message is not at fault, so the consumer
-// keeps it and tries again.
-func Outage(err error) error { return fmt.Errorf("%w: %w", ErrOutage, err) }

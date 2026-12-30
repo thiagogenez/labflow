@@ -3,13 +3,14 @@ package order
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
@@ -46,7 +47,8 @@ var lateChargeRefunds = promauto.NewCounterVec(prometheus.CounterOpts{
 	Help: "Late-charge refund events handled, by outcome: recorded, duplicate (already recorded), waiting (the order is still pending), rejected (can never be applied; dead-lettered) or expired (older than 7 days).",
 }, []string{"outcome"})
 
-// The outcomes of a late-charge refund event.
+// The outcomes of a late-charge refund event; the store returns the first
+// four.
 const (
 	refundOutcomeRecorded  = "recorded"
 	refundOutcomeDuplicate = "duplicate"
@@ -64,97 +66,119 @@ const (
 	maxEventAmount = 1<<53 - 1
 )
 
-// check returns the event's amount and time, or why the event can never be
-// processed: everything that needs no database to tell. A currency other
-// than the shop's is an amount that is not the order's total.
-func (e *lateChargeRefunded) check(unreadable error) (amount int64, at time.Time, reason string) {
-	if unreadable != nil {
-		return 0, time.Time{}, "the message is not a readable event"
-	}
-	amount, err := strconv.ParseInt(string(e.Data.Amount), 10, 64)
-	at, timeErr := time.Parse(time.RFC3339, e.Time)
+// maxLogged bounds what of an unchecked event's ID, type and subject reaches
+// a log line or a span: a canonical UUID has 36 characters and an event type
+// under 100, and anything longer is not one.
+const maxLogged = 100
+
+func clip(s string) string { return s[:min(len(s), maxLogged)] }
+
+// readable returns the event's time, or why the message can never be
+// processed: it is no event order-api reads, or it has no time to tell its
+// age by. Go's parser also takes a comma before the fraction, which RFC 3339
+// does not.
+func (e *lateChargeRefunded) readable(unreadable error) (at time.Time, reason string) {
+	at, err := time.Parse(time.RFC3339, e.Time)
 	switch {
+	case unreadable != nil:
+		reason = "the message is not a readable event"
 	case e.Type != TypePaymentLateChargeRefunded:
 		reason = "order-api handles no event of this type"
+	case err != nil || strings.Contains(e.Time, ","):
+		reason = "the event has no valid time"
+	}
+	return at, reason
+}
+
+// refund returns the event's amount, or why its refund can never be
+// recorded: everything that needs no database to tell. A currency other
+// than the shop's is an amount that is not the order's total.
+func (e *lateChargeRefunded) refund() (amount int64, reason string) {
+	amount, err := strconv.ParseInt(string(e.Data.Amount), 10, 64)
+	switch {
 	case !canonicalUUID(e.ID):
 		reason = "the event ID is not a UUID in its canonical spelling"
 	case !canonicalUUIDv7(e.Data.OrderID):
 		reason = "the order ID is not one order-api issues"
+	case e.Subject != e.Data.OrderID:
+		reason = "the subject is not the order ID"
 	case err != nil || amount < 1 || amount > maxEventAmount:
 		reason = "the amount is not an integer from 1 to 2^53 - 1"
 	case e.Data.Currency != currency:
 		reason = "the currency is not the order's"
-	case timeErr != nil:
-		reason = "the event has no valid time"
 	}
-	return amount, at, reason
-}
-
-// refundFailure turns a failure to record a refund into the consumer's
-// answer: an outage when the database could not be reached or could not
-// answer now, so the event is kept and handled again, and otherwise the
-// error itself, a defect.
-func refundFailure(err error) error {
-	if notTheDatabases := (eventError{}); !errors.As(err, &notTheDatabases) && postgres.Unavailable(err) {
-		return rabbitmq.Outage(err)
-	}
-	return err
+	return amount, reason
 }
 
 // HandleEvent handles one message of order-api's queue: payment-api's event
 // for a refunded late charge. It records the refund on the order and writes
 // order-api's own event of it, which carries the customer's contact. It runs
 // as a child of the event's trace context (D61), so the event it writes
-// continues that trace; an event without one starts a trace of its own.
+// continues that trace and every line it logs carries the trace ID; an event
+// without one starts a trace of its own. Every outcome is counted once; a
+// failure is no outcome, and is logged with the event's identity before the
+// consumer holds the message or counts a failed delivery.
 func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 	var e lateChargeRefunded
 	unreadable := json.Unmarshal(body, &e)
 	ctx, span := tracer.Start(propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": e.TraceParent}),
 		"process order-api", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(
 			attribute.String("messaging.system", "rabbitmq"), attribute.String("messaging.operation.type", "process"),
-			attribute.String("messaging.message.id", e.ID), attribute.String("cloudevents.event_type", e.Type)))
+			attribute.String("messaging.message.id", clip(e.ID)), attribute.String("cloudevents.event_type", clip(e.Type))))
 	defer span.End()
-	fields := []any{"event_id", e.ID, "event_type", e.Type, "subject", e.Subject}
-	amount, refundedAt, reason := e.check(unreadable)
-	if reason != "" {
+	fields := []any{"event_id", clip(e.ID), "event_type", clip(e.Type), "subject", clip(e.Subject)}
+	reject := func(reason string) error {
 		lateChargeRefunds.WithLabelValues(refundOutcomeRejected).Inc()
 		s.log.WarnContext(ctx, "late charge refund rejected", append(fields, "reason", reason)...)
 		return rabbitmq.Reject(reason)
 	}
-	// Processing ends 7 days after the event's time (D64).
+	refundedAt, reason := e.readable(unreadable)
+	if reason != "" {
+		return reject(reason)
+	}
+	// Processing ends 7 days after the event's time (D64), whatever else is
+	// wrong with the event: a rejection would keep it 7 more days.
 	if s.now().Sub(refundedAt) > maxEventAge {
 		lateChargeRefunds.WithLabelValues(refundOutcomeExpired).Inc()
 		s.log.WarnContext(ctx, "skipped an event older than 7 days", fields...)
 		return nil
 	}
+	amount, reason := e.refund()
+	if reason != "" {
+		return reject(reason)
+	}
 	var relayed string
-	verdict, err := s.store.RecordLateChargeRefund(ctx, e.Data.OrderID, amount, refundedAt, func(c Customer) (outbox.Event, error) {
+	var unbuilt error // the event builder's failure is not the database's
+	outcome, err := s.store.RecordLateChargeRefund(ctx, e.Data.OrderID, amount, refundedAt, func(c Customer) (outbox.Event, error) {
 		id, payload, err := lateChargeRefundedEvent(ctx, e.Data.OrderID, c, amount)
-		relayed = id
+		relayed, unbuilt = id, err
 		return outbox.Event{ID: id, Topic: outboxTopic, AggregateID: e.Data.OrderID, Type: TypeOrderLateChargeRefunded, Payload: payload}, err
 	})
 	if err != nil {
-		return refundFailure(err)
+		span.SetStatus(codes.Error, "late charge refund not recorded")
+		if unbuilt == nil && postgres.Unavailable(err) {
+			// The database could not be reached or could not answer now: the
+			// event is kept and handled again.
+			s.log.WarnContext(ctx, "late charge refund not recorded: the database is unavailable", append(fields, "error", err)...)
+			return rabbitmq.Outage(err)
+		}
+		s.log.ErrorContext(ctx, "late charge refund not recorded", append(fields, "error", err)...)
+		return err
 	}
-	switch verdict {
-	case refundRecorded:
-		lateChargeRefunds.WithLabelValues(refundOutcomeRecorded).Inc()
+	if outcome == refundOutcomeRejected {
+		return reject("the refund is not this order's: no such order, one that is paid or failed by a decline, or another amount")
+	}
+	lateChargeRefunds.WithLabelValues(outcome).Inc()
+	switch outcome {
+	case refundOutcomeRecorded:
 		s.log.InfoContext(ctx, "late charge refund recorded", append(fields, "relayed_event_id", relayed)...)
-		return nil
-	case refundDuplicate:
-		lateChargeRefunds.WithLabelValues(refundOutcomeDuplicate).Inc()
+	case refundOutcomeDuplicate:
 		s.log.InfoContext(ctx, "late charge refund already recorded", fields...)
-		return nil
-	case refundPending:
+	case refundOutcomeWaiting:
 		// The order's failure is not recorded yet: the queue's policy brings
 		// the event back, after a minute at first.
-		lateChargeRefunds.WithLabelValues(refundOutcomeWaiting).Inc()
 		s.log.InfoContext(ctx, "late charge refund waits for its order to fail", fields...)
 		return rabbitmq.Later("the order is still pending")
-	default: // refundRefused
-		const reason = "the refund is not this order's: no such order, one that is paid or failed by a decline, or another amount"
-		lateChargeRefunds.WithLabelValues(refundOutcomeRejected).Inc()
-		s.log.WarnContext(ctx, "late charge refund rejected", append(fields, "reason", reason)...)
-		return rabbitmq.Reject(reason)
 	}
+	return nil
 }

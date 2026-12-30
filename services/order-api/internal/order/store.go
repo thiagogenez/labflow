@@ -269,40 +269,22 @@ func (s *Store) MarkFailed(ctx context.Context, orderID, declineCode string, e *
 	return changed && err == nil, err
 }
 
-// eventError is a failure to build an event inside a transaction: not the
-// database's, whatever it wraps.
-type eventError struct{ error }
-
-func (e eventError) Unwrap() error { return e.error }
-
-// refundVerdict is what RecordLateChargeRefund found the refund to be.
-type refundVerdict int
-
-const (
-	// refundRefused: the refund is not this order's to record, and never
-	// will be: no such order, one that is paid or failed by a decline, or
-	// another amount.
-	refundRefused refundVerdict = iota
-	// refundRecorded: recorded by this call.
-	refundRecorded
-	// refundDuplicate: the order already holds its refund.
-	refundDuplicate
-	// refundPending: the order is still pending, so its failure is not
-	// recorded yet.
-	refundPending
-)
-
 // RecordLateChargeRefund records, on an order that failed for lack of a
 // payment confirmation, that the charge its provider made after all was
 // refunded: the amount, which must be the order's total, and when (D50,
 // D51). In the same transaction it writes to the outbox the event that
 // event builds for the order's customer, so one refund is one event. It
 // decides under the order's row lock, so replicas handling the same event
-// take turns, and it never touches the order's status.
+// take turns, and it never touches the order's status. It returns what
+// became of the refund, as order_late_charge_refunds_total labels it:
+// recorded; duplicate, the order already holds it; waiting, the order is
+// still pending, so its failure is not recorded yet; or rejected, the refund
+// is not this order's and never will be: no such order, another amount, or
+// an order that is paid or failed by a decline.
 func (s *Store) RecordLateChargeRefund(ctx context.Context, orderID string, amount int64, refundedAt time.Time,
-	event func(Customer) (outbox.Event, error)) (refundVerdict, error) {
-	verdict := refundRefused
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	event func(Customer) (outbox.Event, error)) (outcome string, err error) {
+	outcome = refundOutcomeRejected
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var status, declineCode string
 		var total int64
 		var recorded bool
@@ -314,13 +296,17 @@ func (s *Store) RecordLateChargeRefund(ctx context.Context, orderID string, amou
 			return nil
 		case err != nil:
 			return err
+		case total != amount:
+			// Whatever the order's state: no wait and no repeat makes
+			// another amount this order's refund.
+			return nil
 		case recorded:
-			verdict = refundDuplicate
+			outcome = refundOutcomeDuplicate
 			return nil
 		case status == StatusPendingPayment:
-			verdict = refundPending
+			outcome = refundOutcomeWaiting
 			return nil
-		case status != StatusPaymentFailed || declineCode != "" || total != amount:
+		case status != StatusPaymentFailed || declineCode != "":
 			return nil
 		}
 		if _, err := tx.Exec(ctx, `UPDATE orders SET late_charge_refund_amount = $2, late_charge_refunded_at = $3, updated_at = now()
@@ -329,18 +315,18 @@ func (s *Store) RecordLateChargeRefund(ctx context.Context, orderID string, amou
 		}
 		e, err := event(customer)
 		if err != nil {
-			return eventError{err}
+			return err
 		}
 		if err := outbox.Write(ctx, tx, e); err != nil {
 			return err
 		}
-		verdict = refundRecorded
+		outcome = refundOutcomeRecorded
 		return nil
 	})
 	if err != nil {
-		return refundRefused, err
+		return "", err
 	}
-	return verdict, nil
+	return outcome, nil
 }
 
 var (

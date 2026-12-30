@@ -340,25 +340,23 @@ func TestDefinitionsPolicies(t *testing.T) {
 	want[orderQueue]["delayed-retry-type"] = "failed"
 	want[orderQueue]["delayed-retry-min"] = 60000.0
 	want[orderQueue]["delayed-retry-max"] = 300000.0
-	got := map[string]map[string]any{}
 	for _, q := range queues {
-		got[q.Name] = q.Definition
-		if !reflect.DeepEqual(q.Definition, want[q.Name]) {
-			t.Errorf("%s policy = %v, want %v", q.Name, q.Definition, want[q.Name])
+		// RabbitMQ waits the minimum times the delivery count, up to the
+		// maximum: 1, 2, 3, 4 and 5 minutes, and the limit ends it there.
+		name := q.Name + " has the policy its consumer relies on"
+		if q.Name == orderQueue {
+			name = "LCO-12 the order-api queue redelivers a failed delivery 1 minute later, then 2, 3, 4 and 5, and dead-letters the sixth failure"
 		}
+		t.Run(name, func(t *testing.T) {
+			if !reflect.DeepEqual(q.Definition, want[q.Name]) {
+				t.Errorf("%s policy = %v, want %v", q.Name, q.Definition, want[q.Name])
+			}
+		})
 		delete(want, q.Name)
 	}
 	if len(want) > 0 {
 		t.Errorf("queues missing: %v", want)
 	}
-	t.Run("LCO-12 the order-api queue redelivers a failed delivery 1 minute later, then 2, 3, 4 and 5, and dead-letters the sixth failure", func(t *testing.T) {
-		p := got[orderQueue]
-		// RabbitMQ waits the minimum times the delivery count, up to the maximum.
-		if p["delayed-retry-type"] != "failed" || p["delayed-retry-min"] != 60000.0 || p["delayed-retry-max"] != 300000.0 ||
-			p["delivery-limit"] != 5.0 || p["dead-letter-exchange"] != "labflow.dead-letter" || p["dead-letter-routing-key"] != orderQueue {
-			t.Errorf("order-api policy = %v", p)
-		}
-	})
 }
 
 // A message its consumer keeps returning reaches the dead-letter queue once

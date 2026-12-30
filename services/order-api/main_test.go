@@ -162,20 +162,7 @@ func TestServeRecordsALateChargeRefundFromItsQueue(t *testing.T) {
 		}
 		rabbitmqtest.Purge(t, service)
 		configure(t, dsn, "127.0.0.1:0", rabbitmqtest.URL(t, service))
-		ctx, stop := context.WithCancel(t.Context())
-		returned := make(chan error, 1)
-		go func() { returned <- serve(ctx) }()
-		t.Cleanup(func() {
-			stop()
-			select {
-			case err := <-returned:
-				if err != nil {
-					t.Errorf("serve returned %v", err)
-				}
-			case <-time.After(30 * time.Second):
-				t.Error("serve did not return after its context ended")
-			}
-		})
+		start(t)
 
 		eventID := uuid.Must(uuid.NewV7()).String()
 		body := fmt.Sprintf(`{"specversion":"1.0","id":%q,"source":"/payment-api","type":%q,"subject":%q,"time":%q,
@@ -220,22 +207,31 @@ func TestServeIsReadyWithoutABroker(t *testing.T) {
 		addr := free.Addr().String()
 		_ = free.Close() // the service takes the port just freed
 		configure(t, dsn, addr, "amqp://order-api:unused@127.0.0.1:1/labflow")
-		ctx, stop := context.WithCancel(t.Context())
-		returned := make(chan error, 1)
-		go func() { returned <- serve(ctx) }()
+		start(t) // and, when the test ends, the consumer stops trying
 		deadline := time.Now().Add(10 * time.Second)
-		for httpserver.Probe(ctx, addr) != nil {
+		for httpserver.Probe(t.Context(), addr) != nil {
 			if time.Now().After(deadline) {
-				t.Fatalf("the service is not ready after 10 seconds: %v", httpserver.Probe(ctx, addr))
+				t.Fatalf("the service is not ready after 10 seconds: %v", httpserver.Probe(t.Context(), addr))
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		// Longer than the consumer's first wait: it is still trying, and the
-		// service is still ready.
+		// Longer than the consumer's first wait: the service is still ready.
 		time.Sleep(1500 * time.Millisecond)
-		if err := httpserver.Probe(ctx, addr); err != nil {
+		if err := httpserver.Probe(t.Context(), addr); err != nil {
 			t.Errorf("the service stopped being ready: %v", err)
 		}
+	})
+}
+
+// start runs the service with the environment configure set. When the test
+// ends it stops the service, which must then return, without an error,
+// within 30 seconds.
+func start(t *testing.T) {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	returned := make(chan error, 1)
+	go func() { returned <- serve(ctx) }()
+	t.Cleanup(func() {
 		stop()
 		select {
 		case err := <-returned:
@@ -243,7 +239,7 @@ func TestServeIsReadyWithoutABroker(t *testing.T) {
 				t.Errorf("serve returned %v", err)
 			}
 		case <-time.After(30 * time.Second):
-			t.Error("serve did not return: its consumer did not stop trying")
+			t.Error("serve did not return after its context ended")
 		}
 	})
 }

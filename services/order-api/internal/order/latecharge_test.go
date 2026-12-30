@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"reflect"
@@ -18,21 +19,50 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/thiagogenez/labflow/libs/go/logging"
-	"github.com/thiagogenez/labflow/libs/go/outbox"
 	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
 )
+
+// settledOrder returns a maker of orders that were checked out with a
+// pending payment and then reconciled against what payment-api reads.
+func settledOrder(read func(string) (int, string)) func(*testing.T, *testAPI) string {
+	return func(t *testing.T, a *testAPI) string {
+		t.Helper()
+		id := pendingOrder(t, a)
+		a.pay.reading(read)
+		a.at(t, id, 15*time.Second)
+		if n := a.svc.Reconcile(t.Context()); n != 1 {
+			t.Fatalf("%d orders reconciled, want 1", n)
+		}
+		return id
+	}
+}
 
 // failedOrder checks out an order whose payment never settles and is found
 // cancelled, so it fails with no decline code, and returns its ID.
 func failedOrder(t *testing.T, a *testAPI) string {
 	t.Helper()
-	id := pendingOrder(t, a)
-	a.pay.reading(cancelledPayment)
-	a.at(t, id, 15*time.Second)
-	if n := a.svc.Reconcile(t.Context()); n != 1 || a.status(t, id) != StatusPaymentFailed {
-		t.Fatalf("%d orders reconciled and the order is %s, want 1 and payment_failed", n, a.status(t, id))
+	id := settledOrder(cancelledPayment)(t, a)
+	if got := a.status(t, id); got != StatusPaymentFailed {
+		t.Fatalf("the order is %s, want payment_failed", got)
 	}
 	return id
+}
+
+// refundedOrder is a failed order whose late charge's refund is recorded.
+func refundedOrder(t *testing.T, a *testAPI) string {
+	t.Helper()
+	id := failedOrder(t, a)
+	if err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, nil)); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// aged gives an event a time that long before the test's clock.
+func aged(a *testAPI, age time.Duration) func(envelope, data map[string]any) {
+	return func(e, _ map[string]any) {
+		e["time"] = a.clock.now().Add(-age).UTC().Format("2006-01-02T15:04:05.000Z")
+	}
 }
 
 // refundEvent is payment-api's late_charge_refunded event, from the
@@ -116,42 +146,6 @@ func TestLateChargeRefundIsRecordedAndShown(t *testing.T) {
 	})
 }
 
-func TestLateChargeRefundIsRecordedOnlyOnItsOrder(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		order  func(*testing.T, *testAPI) string
-		change func(envelope, data map[string]any)
-	}{
-		{"LCO-02 nothing is recorded on an order still pending", pendingOrder, nil},
-		{"LCO-02 nothing is recorded on a paid order", func(t *testing.T, a *testAPI) string {
-			id := pendingOrder(t, a)
-			a.pay.reading(payment("succeeded", orderTotal))
-			a.at(t, id, 15*time.Second)
-			a.svc.Reconcile(t.Context())
-			return id
-		}, nil},
-		{"LCO-02 nothing is recorded on an order that failed by a decline", func(t *testing.T, a *testAPI) string {
-			id := pendingOrder(t, a)
-			a.pay.reading(failedPayment)
-			a.at(t, id, 15*time.Second)
-			a.svc.Reconcile(t.Context())
-			return id
-		}, nil},
-		{"LCO-02 nothing is recorded when the amount is not the order's total", failedOrder,
-			func(_, data map[string]any) { data["amount"] = orderTotal - 1 }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			a := newAPI(t)
-			id := tt.order(t, a)
-			status := a.status(t, id)
-			_ = a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, tt.change)) // its answer is another criterion's
-			if amount, at := a.recordedRefund(t, id); amount != nil || at != nil || a.status(t, id) != status {
-				t.Fatalf("recorded %v at %v on an order now %s, was %s; want nothing recorded", amount, at, a.status(t, id), status)
-			}
-		})
-	}
-}
-
 // relayed returns the order's order.late_charge_refunded events in the
 // outbox.
 func (a *testAPI) relayed(t *testing.T, orderID string) [][]byte {
@@ -218,8 +212,7 @@ func TestLateChargeRefundIsRelayedOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		amount, at := a.recordedRefund(t, id)
-		later := func(e, _ map[string]any) { e["time"] = a.clock.now().UTC().Format("2006-01-02T15:04:05.000Z") }
-		for name, again := range map[string][]byte{"the same event": first, "another event": refundEvent(t, a, id, later)} {
+		for name, again := range map[string][]byte{"the same event": first, "another event": refundEvent(t, a, id, aged(a, 0))} {
 			if err := a.svc.HandleEvent(t.Context(), again); err != nil {
 				t.Errorf("%s again: %v, want it acknowledged", name, err)
 			}
@@ -257,35 +250,36 @@ func TestLateChargeRefundIsRelayedOnce(t *testing.T) {
 }
 
 func TestLateChargeRefundThatCanNeverApplyIsRejected(t *testing.T) {
-	settled := func(read func(string) (int, string)) func(*testing.T, *testAPI) string {
-		return func(t *testing.T, a *testAPI) string {
-			id := pendingOrder(t, a)
-			a.pay.reading(read)
-			a.at(t, id, 15*time.Second)
-			a.svc.Reconcile(t.Context())
-			return id
-		}
-	}
+	otherAmount := func(_, data map[string]any) { data["amount"] = orderTotal + 1 }
 	for _, tt := range []struct {
 		name   string
 		order  func(*testing.T, *testAPI) string
 		change func(envelope, data map[string]any)
 	}{
 		{"LCO-13 an order order-api does not have", func(*testing.T, *testAPI) string { return uuid.Must(uuid.NewV7()).String() }, nil},
-		{"LCO-13 a paid order", settled(payment("succeeded", orderTotal)), nil},
-		{"LCO-13 a failed order that has a decline code", settled(failedPayment), nil},
-		{"LCO-13 an amount that is not the order's total", failedOrder, func(_, data map[string]any) { data["amount"] = orderTotal + 1 }},
+		{"LCO-13 a paid order", settledOrder(payment("succeeded", orderTotal)), nil},
+		{"LCO-13 a failed order that has a decline code", settledOrder(failedPayment), nil},
+		{"LCO-13 an amount that is not the order's total", failedOrder, otherAmount},
+		{"LCO-13 an amount that is not the total of an order still pending", pendingOrder, otherAmount},
+		{"LCO-13 an amount that is not the total of an order whose refund is recorded", refundedOrder, otherAmount},
 		{"LCO-13 a currency that is not EUR", failedOrder, func(_, data map[string]any) { data["currency"] = "USD" }},
 	} {
 		t.Run(tt.name+" is rejected at once and nothing is recorded", func(t *testing.T) {
 			a := newAPI(t)
 			id := tt.order(t, a)
+			written := func() int {
+				return a.count(t, `SELECT count(*) FROM orders WHERE late_charge_refunded_at IS NOT NULL`) + a.count(t, `SELECT count(*) FROM outbox`)
+			}
+			before, status := written(), ""
+			if a.count(t, `SELECT count(*) FROM orders WHERE id = $1`, id) == 1 {
+				status = a.status(t, id)
+			}
 			err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, tt.change))
 			if !errors.Is(err, rabbitmq.ErrReject) {
 				t.Fatalf("HandleEvent answered %v, want a rejection", err)
 			}
-			if n := a.count(t, `SELECT count(*) FROM orders WHERE late_charge_refunded_at IS NOT NULL`) + len(a.relayed(t, id)); n != 0 {
-				t.Fatalf("%d refunds or events were written for a rejected event", n)
+			if written() != before || (status != "" && a.status(t, id) != status) {
+				t.Fatalf("a rejected event wrote a refund or an event, or changed the order's status from %q", status)
 			}
 		})
 	}
@@ -316,6 +310,8 @@ func TestLateChargeRefundEventIsCheckedBeforeTheDatabase(t *testing.T) {
 		"no time":                                         func(e, _ map[string]any) { delete(e, "time") },
 		"a time that is no RFC 3339 time":                 func(e, _ map[string]any) { e["time"] = "yesterday" },
 		"no data":                                         func(e, _ map[string]any) { delete(e, "data") },
+		"a subject that is not the order ID":              func(e, _ map[string]any) { e["subject"] = uuid.Must(uuid.NewV7()).String() },
+		"a time with a comma before its fraction":         func(e, _ map[string]any) { e["time"] = time.Now().UTC().Format("2006-01-02T15:04:05") + ",500Z" },
 	} {
 		t.Run("LCO-14 "+name+" is rejected before the database", func(t *testing.T) {
 			a := newAPI(t)
@@ -347,25 +343,30 @@ func TestLateChargeRefundEventIsCheckedBeforeTheDatabase(t *testing.T) {
 
 func TestLateChargeRefundEventOlderThanSevenDaysIsSkipped(t *testing.T) {
 	const week = 7 * 24 * time.Hour
-	at := func(a *testAPI, age time.Duration) func(envelope, data map[string]any) {
-		return func(e, _ map[string]any) {
-			e["time"] = a.clock.now().Add(-age).UTC().Format("2006-01-02T15:04:05.000Z")
-		}
-	}
 	t.Run("LCO-15 an event older than 7 days is acknowledged and records nothing", func(t *testing.T) {
 		a := newAPI(t)
 		id := failedOrder(t, a)
-		if err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, at(a, week+time.Minute))); err != nil {
+		if err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, aged(a, week+time.Minute))); err != nil {
 			t.Fatalf("HandleEvent answered %v, want the event acknowledged", err)
 		}
 		if amount, _ := a.recordedRefund(t, id); amount != nil || len(a.relayed(t, id)) != 0 {
 			t.Fatalf("refund recorded: %t, with %d events; want nothing for an expired event", amount != nil, len(a.relayed(t, id)))
 		}
 	})
+	t.Run("LCO-15 an event older than 7 days is skipped as expired whatever else is wrong with it", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		before := refunds("expired")
+		old := aged(a, week+time.Minute)
+		body := refundEvent(t, a, id, func(e, d map[string]any) { old(e, d); d["amount"], e["id"] = "13240", "not-a-uuid" })
+		if err := a.svc.HandleEvent(t.Context(), body); err != nil || refunds("expired") != before+1 {
+			t.Fatalf("HandleEvent answered %v and expired was counted %v times; want the event acknowledged and counted once", err, refunds("expired")-before)
+		}
+	})
 	t.Run("LCO-15 an event a minute short of 7 days old is still recorded", func(t *testing.T) {
 		a := newAPI(t)
 		id := failedOrder(t, a)
-		if err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, at(a, week-time.Minute))); err != nil {
+		if err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, aged(a, week-time.Minute))); err != nil {
 			t.Fatal(err)
 		}
 		if amount, _ := a.recordedRefund(t, id); amount == nil {
@@ -420,22 +421,9 @@ func TestLateChargeRefundThroughAnOutageOrADefect(t *testing.T) {
 			t.Fatal("the refund is recorded although handling failed")
 		}
 	})
-	t.Run("LCO-18 a failure to build the event is not taken for the database's", func(t *testing.T) {
-		a := newAPI(t)
-		id := failedOrder(t, a)
-		_, err := a.svc.store.RecordLateChargeRefund(t.Context(), id, orderTotal, a.clock.now(), func(Customer) (outbox.Event, error) {
-			return outbox.Event{}, errors.New("no trace context")
-		})
-		if err = refundFailure(err); err == nil || slices.ContainsFunc(answers, func(answer error) bool { return errors.Is(err, answer) }) {
-			t.Fatalf("the failure is answered %v, want a plain error", err)
-		}
-		if amount, _ := a.recordedRefund(t, id); amount != nil {
-			t.Fatal("the refund is recorded although its event could not be built")
-		}
-	})
 }
 
-// refunds reads order_late_charge_refunds_total for an outcome.
+// refunds reads order_late_charge_refunds_total for an outcome.// refunds reads order_late_charge_refunds_total for an outcome.
 func refunds(outcome string) float64 {
 	return testutil.ToFloat64(lateChargeRefunds.WithLabelValues(outcome))
 }
@@ -443,21 +431,26 @@ func refunds(outcome string) float64 {
 func TestLateChargeRefundsAreCountedAndLogged(t *testing.T) {
 	outcomes := []string{"recorded", "duplicate", "waiting", "rejected", "expired"}
 	t.Run("LCO-21 every outcome is exported from the start, as 0 before it first happens", func(t *testing.T) {
+		lateChargeRefunds.Reset() // as in a process that has handled nothing yet
 		newAPI(t)
 		if n := testutil.CollectAndCount(lateChargeRefunds); n != len(outcomes) {
 			t.Fatalf("order_late_charge_refunds_total exports %d series, want the %d outcomes", n, len(outcomes))
+		}
+		for _, outcome := range outcomes {
+			if got := refunds(outcome); got != 0 {
+				t.Errorf("%s starts at %v, want 0", outcome, got)
+			}
 		}
 	})
 
 	// One event of each outcome, in turn, on a service that logs as order-api
 	// does.
 	a := newAPI(t)
+	failed, broken := failedOrder(t, a), failedOrder(t, a)
+	pending := pendingOrder(t, a)
+	// From here on only the handler logs: the orders exist.
 	var logged bytes.Buffer
 	a.svc.log = logging.New(&logged, "order-api", slog.LevelInfo)
-	failed, pending := failedOrder(t, a), pendingOrder(t, a)
-	old := func(e, _ map[string]any) {
-		e["time"] = a.clock.now().Add(-8 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	}
 	recorded := refundEvent(t, a, failed, nil)
 	const trace = "4bf92f3577b34da6a3ce929d0e0e4736" // the example's
 	for _, step := range []struct {
@@ -469,7 +462,7 @@ func TestLateChargeRefundsAreCountedAndLogged(t *testing.T) {
 		{"waiting", refundEvent(t, a, pending, nil)},
 		{"rejected", refundEvent(t, a, uuid.Must(uuid.NewV7()).String(), nil)},                       // no such order
 		{"rejected", refundEvent(t, a, failed, func(_, d map[string]any) { d["amount"] = "13240" })}, // unreadable amount
-		{"expired", refundEvent(t, a, failed, old)},
+		{"expired", refundEvent(t, a, failed, aged(a, 8*24*time.Hour))},
 	} {
 		before, lines := refunds(step.outcome), strings.Count(logged.String(), "\n")
 		_ = a.svc.HandleEvent(t.Context(), step.body) // the answers are other criteria's
@@ -496,22 +489,81 @@ func TestLateChargeRefundsAreCountedAndLogged(t *testing.T) {
 			}
 		})
 	}
-	t.Run("LCO-23 no line holds the event's data or the customer's", func(t *testing.T) {
-		for _, data := range []string{"13240", "EUR", "ada@example.com", "Ada", `"data"`} {
-			if strings.Contains(logged.String(), data) {
-				t.Errorf("the log holds %q:\n%s", data, logged.String())
+	// last returns the lines logged since the log had that many.
+	last := func(lines int) []string { return strings.Split(strings.TrimSpace(logged.String()), "\n")[lines:] }
+	t.Run("LCO-23 an event that could not be recorded for a defect is logged with its ID, type, subject and trace ID", func(t *testing.T) {
+		body := refundEvent(t, a, broken, nil)
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+		lines := strings.Count(logged.String(), "\n")
+		_ = a.svc.HandleEvent(t.Context(), body)
+		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+		var event struct{ ID, Subject string }
+		var line struct {
+			EventID   string `json:"event_id"`
+			EventType string `json:"event_type"`
+			Subject   string `json:"subject"`
+			TraceID   string `json:"trace_id"`
+			Error     string `json:"error"`
+		}
+		_ = json.Unmarshal(body, &event)
+		added := last(lines)
+		if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil || line.EventID != event.ID ||
+			line.EventType != TypePaymentLateChargeRefunded || line.Subject != event.Subject || line.TraceID != trace || line.Error == "" {
+			t.Fatalf("logged %q; want one line with event %s, its type, subject %s, trace %s and the error", added, event.ID, event.Subject, trace)
+		}
+	})
+	t.Run("LCO-23 no line holds a member other than the event's ID, type and subject, the trace, and what was done", func(t *testing.T) {
+		allowed := []string{"time", "level", "msg", "service", "trace_id", "span_id", "event_id", "event_type", "subject", "reason", "relayed_event_id", "error"}
+		for _, text := range last(0) {
+			var line map[string]any
+			if err := json.Unmarshal([]byte(text), &line); err != nil {
+				t.Fatalf("%v: %s", err, text)
+			}
+			for member, value := range line {
+				if !slices.Contains(allowed, member) {
+					t.Errorf("a line holds %s=%v: %s", member, value, text)
+				}
+			}
+			for _, data := range []any{float64(orderTotal), "13240", "EUR", "ada@example.com", "Ada"} {
+				if slices.Contains(slices.Collect(maps.Values(line)), data) {
+					t.Errorf("a line holds the value %v: %s", data, text)
+				}
 			}
 		}
 	})
 	t.Run("LCO-23 a body that is no event is logged once, with a trace ID of its own", func(t *testing.T) {
 		lines := strings.Count(logged.String(), "\n")
 		_ = a.svc.HandleEvent(t.Context(), []byte("not json"))
-		added := strings.Split(strings.TrimSpace(logged.String()), "\n")[lines:]
+		added := last(lines)
 		var line struct {
 			TraceID string `json:"trace_id"`
 		}
 		if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil || len(line.TraceID) != 32 || line.TraceID == trace {
 			t.Fatalf("logged %q; want one line with a trace ID of its own", added)
+		}
+	})
+}
+
+func TestLateChargeRefundThroughAnOutageIsLogged(t *testing.T) {
+	t.Run("LCO-23 an event kept through an outage is logged with its ID, type, subject and trace ID", func(t *testing.T) {
+		a := newAPI(t)
+		body := refundEvent(t, a, failedOrder(t, a), nil)
+		var logged bytes.Buffer
+		a.svc.log = logging.New(&logged, "order-api", slog.LevelInfo)
+		a.pool.Close()
+		_ = a.svc.HandleEvent(t.Context(), body)
+		var event struct{ ID, Subject string }
+		var line struct {
+			EventID   string `json:"event_id"`
+			EventType string `json:"event_type"`
+			Subject   string `json:"subject"`
+			TraceID   string `json:"trace_id"`
+		}
+		_ = json.Unmarshal(body, &event)
+		added := strings.Split(strings.TrimSpace(logged.String()), "\n")
+		if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil || line.EventID != event.ID ||
+			line.EventType != TypePaymentLateChargeRefunded || line.Subject != event.Subject || len(line.TraceID) != 32 {
+			t.Fatalf("logged %q; want one line with event %s, its type, subject %s and a trace ID", added, event.ID, event.Subject)
 		}
 	})
 }

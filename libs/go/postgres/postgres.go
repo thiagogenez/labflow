@@ -188,9 +188,11 @@ func MigrateFromEnv(ctx context.Context, service string, migrations ...Migration
 // credentials, as after a password rotation), 40 (serialization failure,
 // deadlock), 53 (out of resources), 55 (lock not available), 57 (shutdown,
 // cancelled statement) or 58 (system error), or when it is 25006, a
-// read-only transaction, as on a demoted primary.
+// read-only transaction, as on a demoted primary. A row that cannot be read
+// into its destination is the second kind, although no server error says
+// so: every retry would fail alike.
 func Unavailable(err error) bool {
-	if err == nil {
+	if scan := (pgx.ScanArgError{}); err == nil || errors.As(err, &scan) {
 		return false
 	}
 	var server *pgconn.PgError

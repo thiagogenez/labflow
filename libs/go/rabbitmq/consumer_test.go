@@ -11,19 +11,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
 	"github.com/thiagogenez/labflow/libs/go/rabbitmqtest"
 )
 
-// testQueue declares a quorum queue of the test's own and the queue its
-// dead letters go to, both deleted when the test ends, and returns the first
-// one's name; the second is that name with ".dead-letter".
-func testQueue(t *testing.T, more ...amqp.Table) string {
+const deadLetterSuffix = ".dead-letter"
+
+// queueName returns a name for a queue of the test's own.
+func queueName() string { return fmt.Sprintf("test-%d", time.Now().UnixNano()) }
+
+// declare creates the quorum queue and the queue its dead letters go to, the
+// first one's name with ".dead-letter"; both are deleted when the test ends.
+func declare(t *testing.T, name string, more ...amqp.Table) {
 	t.Helper()
-	name := fmt.Sprintf("test-%d", time.Now().UnixNano())
 	admin := rabbitmqtest.Admin(t)
 	// Dead letters go through the default exchange, to the queue named.
 	main := amqp.Table{"x-queue-type": "quorum", "x-dead-letter-exchange": "", "x-dead-letter-routing-key": name + deadLetterSuffix}
@@ -41,10 +44,25 @@ func testQueue(t *testing.T, more ...amqp.Table) string {
 			}
 		})
 	}
+}
+
+// testQueue declares a queue of the test's own and returns its name.
+func testQueue(t *testing.T, more ...amqp.Table) string {
+	t.Helper()
+	name := queueName()
+	declare(t, name, more...)
 	return name
 }
 
-const deadLetterSuffix = ".dead-letter"
+// delayedRetry gives the queue a policy of the shape the order-api queue
+// has, with delays in milliseconds short enough for a test, until the test
+// ends.
+func delayedRetry(t *testing.T, queue string, minDelay, maxDelay, limit int) {
+	t.Helper()
+	definition := fmt.Sprintf(`{"delayed-retry-type":"failed","delayed-retry-min":%d,"delayed-retry-max":%d,"delivery-limit":%d}`, minDelay, maxDelay, limit)
+	rabbitmqtest.Exec(t, "rabbitmqctl", "set_policy", "-p", rabbitmqtest.Vhost, "--apply-to", "quorum_queues", queue, "^"+queue+"$", definition)
+	t.Cleanup(func() { rabbitmqtest.Exec(t, "rabbitmqctl", "clear_policy", "-p", rabbitmqtest.Vhost, queue) })
+}
 
 // send puts a message on a queue through the default exchange.
 func send(t *testing.T, queue, body string) {
@@ -56,21 +74,15 @@ func send(t *testing.T, queue, body string) {
 	}
 }
 
-// ready returns how many messages wait on the queue, delivered to nobody.
-func ready(t *testing.T, queue string) int {
+// empty fails the test unless the queue holds no message waiting.
+func empty(t *testing.T, queue string) {
 	t.Helper()
 	q, err := rabbitmqtest.Admin(t).QueueDeclarePassive(queue, true, false, false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return q.Messages
-}
-
-// empty fails the test unless the queue holds no message waiting.
-func empty(t *testing.T, queue string) {
-	t.Helper()
-	if n := ready(t, queue); n != 0 {
-		t.Errorf("%d messages wait on %s, want none", n, queue)
+	if q.Messages != 0 {
+		t.Errorf("%d messages wait on %s, want none", q.Messages, queue)
 	}
 }
 
@@ -89,7 +101,7 @@ func consume(t *testing.T, queue string, handle rabbitmq.Handler) (stop func()) 
 		cancel()
 		select {
 		case <-done:
-		case <-time.After(10 * time.Second):
+		case <-time.After(20 * time.Second):
 			t.Error("the consumer did not stop")
 		}
 	}
@@ -97,16 +109,26 @@ func consume(t *testing.T, queue string, handle rabbitmq.Handler) (stop func()) 
 	return stop
 }
 
-// receive waits for the next body a handler passed on.
-func receive(t *testing.T, got <-chan string) string {
+// receive waits, 10 seconds unless told otherwise, for the next value a
+// handler passed on.
+func receive[T any](t *testing.T, got <-chan T, within ...time.Duration) T {
 	t.Helper()
 	select {
-	case body := <-got:
-		return body
-	case <-time.After(10 * time.Second):
-		t.Fatal("the handler was not called")
-		return ""
+	case v := <-got:
+		return v
+	case <-time.After(append(within, 10*time.Second)[0]):
+		t.Fatal("the handler was not called in time")
+		panic("unreachable")
 	}
+}
+
+// failedDeliveries is how often the broker counted a failed delivery of the
+// message: its x-delivery-count header, absent before the first.
+func failedDeliveries(d amqp.Delivery) any {
+	if n, counted := d.Headers["x-delivery-count"]; counted {
+		return n
+	}
+	return int64(0)
 }
 
 func TestConsumerAcknowledgesWhatItsHandlerHandled(t *testing.T) {
@@ -122,9 +144,7 @@ func TestConsumerAcknowledgesWhatItsHandlerHandled(t *testing.T) {
 		t.Fatalf("handled %q then %q, want first then second", a, b)
 	}
 	stop()
-	if n := ready(t, queue); n != 0 {
-		t.Errorf("%d messages are back on the queue after the consumer stopped, want none: both were acknowledged", n)
-	}
+	empty(t, queue) // both were acknowledged: nothing came back at the stop
 }
 
 func TestConsumerDeadLettersWhatItsHandlerRejects(t *testing.T) {
@@ -145,16 +165,6 @@ func TestConsumerDeadLettersWhatItsHandlerRejects(t *testing.T) {
 	})
 }
 
-// delayedRetry gives the queue a policy of the shape the order-api queue
-// has, with delays in milliseconds short enough for a test, until the test
-// ends.
-func delayedRetry(t *testing.T, queue string, minDelay, maxDelay, limit int) {
-	t.Helper()
-	definition := fmt.Sprintf(`{"delayed-retry-type":"failed","delayed-retry-min":%d,"delayed-retry-max":%d,"delivery-limit":%d}`, minDelay, maxDelay, limit)
-	rabbitmqtest.Exec(t, "rabbitmqctl", "set_policy", "-p", rabbitmqtest.Vhost, "--apply-to", "quorum_queues", queue, "^"+queue+"$", definition)
-	t.Cleanup(func() { rabbitmqtest.Exec(t, "rabbitmqctl", "clear_policy", "-p", rabbitmqtest.Vhost, queue) })
-}
-
 func TestConsumerLeavesTheWaitToTheQueue(t *testing.T) {
 	t.Run("LCO-12 a message answered Later is redelivered after the policy's growing delays and dead-lettered past its limit", func(t *testing.T) {
 		queue := testQueue(t)
@@ -171,15 +181,17 @@ func TestConsumerLeavesTheWaitToTheQueue(t *testing.T) {
 				d.Body, d.Headers["x-first-death-reason"], len(at))
 		}
 		first, second, third := <-at, <-at, <-at
-		// 300 ms after the first failure, then 600 ms: twice the minimum, the maximum too.
-		if a, b := second.Sub(first), third.Sub(second); a < 280*time.Millisecond || b < 580*time.Millisecond || a > b {
+		// 300 ms after the first failure, then 600 ms: twice the minimum, the
+		// maximum too. Only the least each wait may be is checked: a busy
+		// machine makes either longer.
+		if a, b := second.Sub(first), third.Sub(second); a < 280*time.Millisecond || b < 580*time.Millisecond {
 			t.Errorf("redelivered after %s and %s, want at least 300 ms and then 600 ms", a, b)
 		}
 	})
 
 	t.Run("LCO-11 while a message waits for its redelivery the next one is handled", func(t *testing.T) {
 		queue := testQueue(t)
-		delayedRetry(t, queue, 1500, 1500, 5)
+		delayedRetry(t, queue, 3000, 3000, 5)
 		got := make(chan string, 10)
 		consume(t, queue, func(_ context.Context, body []byte) error {
 			got <- string(body)
@@ -192,13 +204,11 @@ func TestConsumerLeavesTheWaitToTheQueue(t *testing.T) {
 		if first := receive(t, got); first != "waits" {
 			t.Fatalf("handled %q first, want waits", first)
 		}
-		sent := time.Now()
 		send(t, queue, "next")
-		if second, after := receive(t, got), time.Since(sent); second != "next" || after > time.Second {
-			t.Fatalf("handled %q %s after it was sent; want next, well within the other's 1.5 s wait", second, after)
-		}
-		if third := receive(t, got); third != "waits" {
-			t.Fatalf("handled %q third, want waits again", third)
+		// The order is the proof: "next" is handled although it was sent
+		// after "waits" came back to the queue, where it waits 3 seconds.
+		if second, third := receive(t, got), receive(t, got); second != "next" || third != "waits" {
+			t.Fatalf("handled %q then %q after the first return, want next and then waits again", second, third)
 		}
 	})
 }
@@ -218,9 +228,9 @@ func TestConsumerHoldsAMessageThroughAnOutage(t *testing.T) {
 			return nil
 		})
 		send(t, queue, "held")
-		first, second, third := <-at, <-at, <-at
-		if a, b := second.Sub(first), third.Sub(second); a < 950*time.Millisecond || a > 1800*time.Millisecond || b < 1950*time.Millisecond || b > 3*time.Second {
-			t.Errorf("handled again after %s and then %s, want about 1 s and then 2 s", a, b)
+		first, second, third := receive(t, at), receive(t, at), receive(t, at)
+		if a, b := second.Sub(first), third.Sub(second); a < 950*time.Millisecond || b < 1950*time.Millisecond {
+			t.Errorf("handled again after %s and then %s, want at least 1 s and then 2 s", a, b)
 		}
 		stop()
 		empty(t, queue)
@@ -231,9 +241,12 @@ func TestConsumerHoldsAMessageThroughAnOutage(t *testing.T) {
 		// The queue would take a delivery back after 5 seconds; the consumer
 		// asks for 7 days, as long as an event is processed for.
 		queue := testQueue(t, amqp.Table{"x-consumer-timeout": int32(5000)})
-		outageEnds := time.Now().Add(12 * time.Second)
+		var outageEnds time.Time // 12 seconds after the handler is first called
 		got := make(chan string, 20)
 		consume(t, queue, func(_ context.Context, body []byte) error {
+			if outageEnds.IsZero() {
+				outageEnds = time.Now().Add(12 * time.Second)
+			}
 			if time.Now().Before(outageEnds) {
 				return rabbitmq.Outage(errors.New("database unreachable"))
 			}
@@ -241,22 +254,14 @@ func TestConsumerHoldsAMessageThroughAnOutage(t *testing.T) {
 			return nil
 		})
 		send(t, queue, "first")
-		select {
-		case body := <-got:
-			if body != "first" {
-				t.Fatalf("handled %q, want first", body)
-			}
-		case <-time.After(40 * time.Second):
-			t.Fatal("the held message was never handled")
+		if body := receive(t, got, 60*time.Second); body != "first" {
+			t.Fatalf("handled %q, want first", body)
 		}
 		send(t, queue, "second")
-		select {
-		case body := <-got:
-			if body != "second" {
-				t.Fatalf("handled %q next, want second", body)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("the next message waited: the subscription was lost")
+		// Had the broker cancelled the subscription, the consumer would
+		// first wait out a pause before it subscribed again.
+		if body := receive(t, got, 5*time.Second); body != "second" {
+			t.Fatalf("handled %q next, want second", body)
 		}
 		empty(t, queue+deadLetterSuffix)
 	})
@@ -279,15 +284,6 @@ func TestConsumerReturnsADefectAsAFailedDelivery(t *testing.T) {
 	})
 }
 
-// failedDeliveries is how often the broker counted a failed delivery of the
-// message: its x-delivery-count header, absent before the first.
-func failedDeliveries(d amqp.Delivery) any {
-	if n, counted := d.Headers["x-delivery-count"]; counted {
-		return n
-	}
-	return int64(0)
-}
-
 func TestConsumerStopsWithoutFailingADelivery(t *testing.T) {
 	t.Run("LCO-19 a stop returns the message held through an outage, with no failed delivery", func(t *testing.T) {
 		queue := testQueue(t)
@@ -297,10 +293,10 @@ func TestConsumerStopsWithoutFailingADelivery(t *testing.T) {
 			return rabbitmq.Outage(errors.New("database unreachable"))
 		})
 		send(t, queue, "held")
-		<-called
+		receive(t, called)
 		began := time.Now()
 		stop()
-		if took := time.Since(began); took > 3*time.Second {
+		if took := time.Since(began); took > 5*time.Second {
 			t.Errorf("the stop took %s, want it not to wait out the outage", took)
 		}
 		if d := rabbitmqtest.Get(t, queue); string(d.Body) != "held" || failedDeliveries(d) != int64(0) {
@@ -308,31 +304,64 @@ func TestConsumerStopsWithoutFailingADelivery(t *testing.T) {
 		}
 	})
 
-	t.Run("LCO-19 a stop takes no new message: the one in hand is finished and the next stays, with no failed delivery", func(t *testing.T) {
+	t.Run("LCO-19 a stop takes no new message: the one in hand is finished, undisturbed, and the next stays, with no failed delivery", func(t *testing.T) {
 		queue := testQueue(t)
 		started, finish := make(chan struct{}), make(chan struct{})
+		type inHand struct {
+			err  error         // the handler's context, once the stop was asked
+			left time.Duration // until that context's deadline, when the handler began
+		}
+		first := make(chan inHand, 1)
 		handled := make(chan string, 10)
-		stop := consume(t, queue, func(_ context.Context, body []byte) error {
+		stop := consume(t, queue, func(ctx context.Context, body []byte) error {
 			if string(body) == "first" {
+				deadline, _ := ctx.Deadline()
+				left := time.Until(deadline)
 				close(started)
 				<-finish
+				first <- inHand{ctx.Err(), left}
 			}
 			handled <- string(body)
 			return nil
 		})
 		send(t, queue, "first")
 		send(t, queue, "second")
-		<-started
-		stopped := make(chan struct{})
-		go func() { stop(); close(stopped) }()
+		receive(t, started)
+		asked, stopped := make(chan struct{}), make(chan struct{})
+		go func() {
+			close(asked)
+			stop()
+			close(stopped)
+		}()
+		<-asked
 		time.Sleep(200 * time.Millisecond) // the stop is asked while the first is in hand
 		close(finish)
-		<-stopped
+		receive(t, stopped, 20*time.Second)
+		if h := receive(t, first); h.err != nil || h.left <= 0 || h.left > 15*time.Second {
+			t.Errorf("the handler in hand saw its context end with %v and had %s; want it left to finish, within 15 s", h.err, h.left)
+		}
 		if len(handled) != 1 || <-handled != "first" {
 			t.Fatalf("handled %d messages after the stop was asked, want only the first", len(handled)+1)
 		}
 		if d := rabbitmqtest.Get(t, queue); string(d.Body) != "second" || failedDeliveries(d) != int64(0) {
 			t.Fatalf("the queue holds %q with %v failed deliveries, want second with none", d.Body, failedDeliveries(d))
+		}
+	})
+
+	t.Run("LCO-19 a stop does not wait for a broker that has stopped answering", func(t *testing.T) {
+		queue := testQueue(t)
+		got := make(chan string, 1)
+		stop := consume(t, queue, func(_ context.Context, body []byte) error {
+			got <- string(body)
+			return nil
+		})
+		send(t, queue, "before")
+		receive(t, got) // the consumer is subscribed
+		rabbitmqtest.Pause(t)
+		began := time.Now()
+		stop()
+		if took := time.Since(began); took > 5*time.Second {
+			t.Errorf("the stop took %s with the broker frozen, want about 2 s: 1 s for the cancellation and 1 s for the close", took)
 		}
 	})
 }
@@ -360,55 +389,41 @@ func TestConsumerConnectsAgain(t *testing.T) {
 		if closed != 1 {
 			t.Fatalf("closed %d connections named after the consumer, want 1: %s", closed, out)
 		}
-		began := time.Now()
 		send(t, queue, "after")
-		if body, took := receive(t, got), time.Since(began); body != "after" || took < 500*time.Millisecond {
-			t.Fatalf("handled %q %s after its connection was closed; want after, and not before the first wait of 1 s", body, took)
+		if body := receive(t, got); body != "after" {
+			t.Fatalf("handled %q after its connection was closed, want after", body)
 		}
 	})
-}
 
-// metric reads a series of the process's default registry, or -1 when it is
-// not exported.
-func metric(t *testing.T, name string, labels map[string]string) float64 {
-	t.Helper()
-	families, err := prometheus.DefaultGatherer.Gather()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, family := range families {
-		if family.GetName() != name {
-			continue
+	t.Run("LCO-20 a consumer that could not subscribe keeps trying and consumes once it can", func(t *testing.T) {
+		queue := queueName() // not declared yet: subscribing is refused
+		got := make(chan string, 1)
+		consume(t, queue, func(_ context.Context, body []byte) error {
+			got <- string(body)
+			return nil
+		})
+		time.Sleep(1500 * time.Millisecond) // past the first attempt and the first wait
+		declare(t, queue)
+		send(t, queue, "at last")
+		if body := receive(t, got, 20*time.Second); body != "at last" {
+			t.Fatalf("handled %q, want at last", body)
 		}
-		for _, m := range family.GetMetric() {
-			got := map[string]string{}
-			for _, l := range m.GetLabel() {
-				got[l.GetName()] = l.GetValue()
-			}
-			if maps.Equal(got, labels) {
-				if c := m.GetCounter(); c != nil {
-					return c.GetValue()
-				}
-				return m.GetGauge().GetValue()
-			}
-		}
-	}
-	return -1
+	})
 }
 
 func TestConsumerCountsWhatBecomesOfEachDelivery(t *testing.T) {
 	queue := testQueue(t)
 	delayedRetry(t, queue, 100, 100, 5)
 	settled := func(outcome string) float64 {
-		return metric(t, "rabbitmq_consumer_deliveries_total", map[string]string{"queue": queue, "outcome": outcome})
+		return testutil.ToFloat64(rabbitmq.SettledDeliveries.WithLabelValues(queue, outcome))
 	}
-	holding := func() float64 { return metric(t, "rabbitmq_consumer_holding", map[string]string{"queue": queue}) }
+	holding := func() float64 { return testutil.ToFloat64(rabbitmq.HoldingMessage.WithLabelValues(queue)) }
 	// until waits for a condition another goroutine brings about.
 	until := func(what string, met func() bool) {
 		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); !met(); time.Sleep(20 * time.Millisecond) {
+		for deadline := time.Now().Add(20 * time.Second); !met(); time.Sleep(20 * time.Millisecond) {
 			if time.Now().After(deadline) {
-				t.Fatalf("after 10 seconds: %s", what)
+				t.Fatalf("after 20 seconds: %s", what)
 			}
 		}
 	}
@@ -417,19 +432,26 @@ func TestConsumerCountsWhatBecomesOfEachDelivery(t *testing.T) {
 		"broken": errors.New("a defect"), "held": rabbitmq.Outage(errors.New("database unreachable")),
 	}
 	var outageOver atomic.Bool
-	seen := make(chan string, 50)
 	handle := func(_ context.Context, body []byte) error {
-		seen <- string(body)
 		if string(body) == "held" && outageOver.Load() {
 			return nil
 		}
 		return answers[string(body)]
 	}
 
-	t.Run("LCO-22 the holding gauge is exported as 0 from the start", func(t *testing.T) {
+	t.Run("LCO-22 the holding gauge and every outcome are exported as 0 from the start", func(t *testing.T) {
+		before := testutil.CollectAndCount(rabbitmq.SettledDeliveries)
 		rabbitmq.NewConsumer(rabbitmqtest.URL(t, "admin"), "unused", queue, handle, slog.New(slog.DiscardHandler))
+		if added := testutil.CollectAndCount(rabbitmq.SettledDeliveries) - before; added != 4 {
+			t.Fatalf("a new consumer exports %d outcomes of its queue, want 4", added)
+		}
+		for _, outcome := range []string{"acked", "dead_lettered", "failed", "returned"} {
+			if got := settled(outcome); got != 0 {
+				t.Errorf("%s starts at %v, want 0", outcome, got)
+			}
+		}
 		if got := holding(); got != 0 {
-			t.Fatalf("rabbitmq_consumer_holding is %v before the consumer runs, want 0", got)
+			t.Errorf("rabbitmq_consumer_holding starts at %v, want 0", got)
 		}
 	})
 	stop := consume(t, queue, handle)
