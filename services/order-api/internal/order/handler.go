@@ -53,11 +53,25 @@ type view struct {
 	Priced
 	DeclineCode string `json:"decline_code,omitempty"`
 	CreatedAt   string `json:"created_at"`
+	// LateChargeRefund is present only when the order's cancelled payment
+	// was charged after all and refunded (D51).
+	LateChargeRefund *refundView `json:"late_charge_refund,omitempty"`
+}
+
+// refundView is a late charge's refund as the API shows it.
+type refundView struct {
+	Amount     int64  `json:"amount"`
+	Currency   string `json:"currency"`
+	RefundedAt string `json:"refunded_at"`
 }
 
 func toView(o Order) view {
-	return view{OrderID: o.ID, Status: o.Status, Customer: o.Customer, ShippingAddress: o.Address, Priced: o.Priced,
+	v := view{OrderID: o.ID, Status: o.Status, Customer: o.Customer, ShippingAddress: o.Address, Priced: o.Priced,
 		DeclineCode: o.DeclineCode, CreatedAt: o.CreatedAt.UTC().Format(time.RFC3339)}
+	if r := o.LateChargeRefund; r != nil {
+		v.LateChargeRefund = &refundView{Amount: r.Amount, Currency: currency, RefundedAt: r.RefundedAt.UTC().Format(time.RFC3339)}
+	}
+	return v
 }
 
 // create answers 201 when paid, 202 while the payment is pending, and 402
@@ -236,6 +250,14 @@ func (h *handler) products(w http.ResponseWriter, r *http.Request) {
 func canonicalUUIDv7(s string) bool {
 	u, err := uuid.Parse(s)
 	return err == nil && u.String() == s && u.Version() == 7 && u.Variant() == uuid.RFC4122
+}
+
+// canonicalUUID reports whether s is a UUID of any version in its canonical
+// spelling, lowercase and hyphenated: uuid.Parse alone also reads a URN,
+// braces and bare hexadecimal.
+func canonicalUUID(s string) bool {
+	u, err := uuid.Parse(s)
+	return err == nil && u.String() == s
 }
 
 // text checks a customer-supplied string: length in characters, no control

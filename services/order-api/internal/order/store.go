@@ -137,7 +137,8 @@ func (s *Store) Create(ctx context.Context, key string, requestHash []byte, o *O
 
 const orderColumns = `id::text, status, email, first_name, last_name, address_line1, address_line2, postal_code, city, country,
 	shipping_zone, shipping_speed, shipping_rate_source, shipping_net, shipping_tax, shipping_gross,
-	net_total, tax_total, gross_total, payment_token, coalesce(decline_code, ''), created_at, coalesce(checkout_traceparent, '')`
+	net_total, tax_total, gross_total, payment_token, coalesce(decline_code, ''), created_at, coalesce(checkout_traceparent, ''),
+	late_charge_refund_amount, late_charge_refunded_at`
 
 // ByKey returns the order an idempotency key belongs to, with the fingerprint
 // of the request that created it.
@@ -154,15 +155,21 @@ func (s *Store) Get(ctx context.Context, id string) (Order, error) {
 
 func (s *Store) load(ctx context.Context, query, arg string, extra ...any) (Order, error) {
 	o := Order{Priced: Priced{Currency: currency}}
+	var refunded *int64
+	var refundedAt *time.Time
 	dest := append([]any{&o.ID, &o.Status, &o.Customer.Email, &o.Customer.FirstName, &o.Customer.LastName,
 		&o.Address.Line1, &o.Address.Line2, &o.Address.PostalCode, &o.Address.City, &o.Address.Country,
 		&o.Priced.Shipping.Zone, &o.Priced.Shipping.Speed, &o.Priced.Shipping.RateSource, &o.Priced.Shipping.Net, &o.Priced.Shipping.Tax, &o.Priced.Shipping.Gross,
-		&o.Priced.Totals.Net, &o.Priced.Totals.Tax, &o.Priced.Totals.Gross, &o.PaymentToken, &o.DeclineCode, &o.CreatedAt, &o.TraceParent}, extra...)
+		&o.Priced.Totals.Net, &o.Priced.Totals.Tax, &o.Priced.Totals.Gross, &o.PaymentToken, &o.DeclineCode, &o.CreatedAt, &o.TraceParent,
+		&refunded, &refundedAt}, extra...)
 	if err := s.pool.QueryRow(ctx, query, arg).Scan(dest...); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Order{}, errNotFound
 		}
 		return Order{}, err
+	}
+	if refunded != nil && refundedAt != nil {
+		o.LateChargeRefund = &LateChargeRefund{Amount: *refunded, RefundedAt: *refundedAt}
 	}
 	rows, err := s.pool.Query(ctx, `SELECT line_number, sku, name, quantity, unit_price_gross, tax_rate_bps,
 		net_amount, tax_amount, gross_amount FROM order_lines WHERE order_id = $1 ORDER BY line_number`, o.ID)
@@ -260,6 +267,66 @@ func (s *Store) MarkFailed(ctx context.Context, orderID, declineCode string, e *
 		return outbox.Write(ctx, tx, *e)
 	})
 	return changed && err == nil, err
+}
+
+// RecordLateChargeRefund records, on an order that failed for lack of a
+// payment confirmation, that the charge its provider made after all was
+// refunded: the amount, which must be the order's total, and when (D50,
+// D51). In the same transaction it writes to the outbox the event that
+// event builds for the order's customer, so one refund is one event. It
+// decides under the order's row lock, so replicas handling the same event
+// take turns, and it never touches the order's status. It returns what
+// became of the refund, as order_late_charge_refunds_total labels it:
+// recorded; duplicate, the order already holds it; waiting, the order is
+// still pending, so its failure is not recorded yet; or rejected, the refund
+// is not this order's and never will be: no such order, another amount, or
+// an order that is paid or failed by a decline.
+func (s *Store) RecordLateChargeRefund(ctx context.Context, orderID string, amount int64, refundedAt time.Time,
+	event func(Customer) (outbox.Event, error)) (outcome string, err error) {
+	outcome = refundOutcomeRejected
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var status, declineCode string
+		var total int64
+		var recorded bool
+		var customer Customer
+		err := tx.QueryRow(ctx, `SELECT status, coalesce(decline_code, ''), gross_total, late_charge_refunded_at IS NOT NULL, email, first_name
+			FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&status, &declineCode, &total, &recorded, &customer.Email, &customer.FirstName)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return nil
+		case err != nil:
+			return err
+		case total != amount:
+			// Whatever the order's state: no wait and no repeat makes
+			// another amount this order's refund.
+			return nil
+		case recorded:
+			outcome = refundOutcomeDuplicate
+			return nil
+		case status == StatusPendingPayment:
+			outcome = refundOutcomeWaiting
+			return nil
+		case status != StatusPaymentFailed || declineCode != "":
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `UPDATE orders SET late_charge_refund_amount = $2, late_charge_refunded_at = $3, updated_at = now()
+			WHERE id = $1`, orderID, amount, refundedAt); err != nil {
+			return err
+		}
+		e, err := event(customer)
+		if err != nil {
+			return err
+		}
+		if err := outbox.Write(ctx, tx, e); err != nil {
+			return err
+		}
+		outcome = refundOutcomeRecorded
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return outcome, nil
 }
 
 var (

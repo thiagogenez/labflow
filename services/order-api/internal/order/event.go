@@ -17,6 +17,11 @@ const (
 	// TypeOrderPaymentFailed is the CloudEvents type of an order whose
 	// payment failed after its customer left the checkout (D50, D51).
 	TypeOrderPaymentFailed = "labflow.order.payment_failed.v1"
+	// TypeOrderLateChargeRefunded is the CloudEvents type of an order whose
+	// cancelled payment was charged after all and refunded; it carries the
+	// customer's contact, which payment-api's event of the same fact cannot
+	// (D50).
+	TypeOrderLateChargeRefunded = "labflow.order.late_charge_refunded.v1"
 	// outboxTopic is order-api's topic, the outbox aggregatetype (D48, D62).
 	outboxTopic = "orders"
 )
@@ -79,6 +84,21 @@ type paymentFailed struct {
 func failedEvent(ctx context.Context, o Order, reason string) (id string, payload []byte, err error) {
 	return envelope(ctx, TypeOrderPaymentFailed, o.ID, paymentFailed{OrderID: o.ID, GrossAmount: o.Priced.Totals.Gross,
 		Currency: currency, Reason: reason, Customer: placedCustomer{Email: o.Customer.Email, FirstName: o.Customer.FirstName}})
+}
+
+type lateChargeRefundRelayed struct {
+	OrderID  string         `json:"order_id"`
+	Customer placedCustomer `json:"customer"`
+	Amount   int64          `json:"amount"`
+	Currency string         `json:"currency"`
+}
+
+// lateChargeRefundedEvent builds the order.late_charge_refunded event of an
+// order whose late charge was refunded, with the personal data of
+// order.placed, so email-worker can tell the customer.
+func lateChargeRefundedEvent(ctx context.Context, orderID string, c Customer, amount int64) (id string, payload []byte, err error) {
+	return envelope(ctx, TypeOrderLateChargeRefunded, orderID, lateChargeRefundRelayed{OrderID: orderID, Amount: amount,
+		Currency: currency, Customer: placedCustomer{Email: c.Email, FirstName: c.FirstName}})
 }
 
 // envelope wraps data in the CloudEvents envelope of an event about an order.

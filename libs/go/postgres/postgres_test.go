@@ -2,6 +2,8 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -9,6 +11,8 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/thiagogenez/labflow/libs/go/config"
 	"github.com/thiagogenez/labflow/libs/go/pgtest"
@@ -92,4 +96,68 @@ func TestDSNFromEnv(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUnavailable(t *testing.T) {
+	server := func(code string) error { return fmt.Errorf("query: %w", &pgconn.PgError{Code: code}) }
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"a refused connection", fmt.Errorf("connect: %w", &pgconn.ConnectError{}), true},
+		{"a deadline that passed", context.DeadlineExceeded, true},
+		{"a closed pool", errors.New("closed pool"), true},
+		{"a lost connection (08006)", server("08006"), true},
+		{"refused credentials (28P01)", server("28P01"), true},
+		{"too many connections (53300)", server("53300"), true},
+		{"a server shutting down (57P01)", server("57P01"), true},
+		{"a cancelled statement (57014)", server("57014"), true},
+		{"a system error (58030)", server("58030"), true},
+		{"a deadlock (40P01)", server("40P01"), true},
+		{"a lock not granted in time (55P03)", server("55P03"), true},
+		{"a read-only transaction (25006)", server("25006"), true},
+		{"a missing column (42703)", server("42703"), false},
+		{"a missing table (42P01)", server("42P01"), false},
+		{"a violated constraint (23505)", server("23505"), false},
+		{"text that is no UUID (22P02)", server("22P02"), false},
+		{"another transaction state (25P02)", server("25P02"), false},
+		{"no error", nil, false},
+	} {
+		t.Run("LCO-16 "+tt.name, func(t *testing.T) {
+			if got := postgres.Unavailable(tt.err); got != tt.want {
+				t.Errorf("Unavailable(%v) = %t, want %t", tt.err, got, tt.want)
+			}
+		})
+	}
+	t.Run("LCO-16 a database that does not answer in time", func(t *testing.T) {
+		pool, err := postgres.Connect(t.Context(), pgtest.NewDSN(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if _, err := pool.Exec(ctx, `SELECT pg_sleep(5)`); !postgres.Unavailable(err) {
+			t.Errorf("Unavailable(%v) = false, want true", err)
+		}
+		pool.Close()
+		if _, err := pool.Exec(t.Context(), `SELECT 1`); !postgres.Unavailable(err) {
+			t.Errorf("after the pool closed: Unavailable(%v) = false, want true", err)
+		}
+		if _, err := postgres.Connect(t.Context(), "postgres://labflow@127.0.0.1:1/labflow"); !postgres.Unavailable(err) {
+			t.Errorf("with nothing listening: Unavailable(%v) = false, want true", err)
+		}
+	})
+	t.Run("LCO-18 a row that cannot be read into its destination is a defect, not an outage", func(t *testing.T) {
+		pool, err := postgres.Connect(t.Context(), pgtest.NewDSN(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		var n int
+		if err := pool.QueryRow(t.Context(), `SELECT 'abc'`).Scan(&n); err == nil || postgres.Unavailable(err) {
+			t.Errorf("Unavailable(%v) = true, want false: every retry would fail alike", err)
+		}
+	})
 }

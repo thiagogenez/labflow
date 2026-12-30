@@ -246,6 +246,18 @@ func TestUpgradeGivesEveryPendingOrderADueTime(t *testing.T) {
 			t.Errorf("order %s: due within 15 seconds %t, %d reconciliations; want true and 0", name, due, reconciliations)
 		}
 	}
+	// The same two orders, one stored before the upgrade and one by the
+	// earlier release after it, which names none of the refund's columns.
+	t.Run("LCO-09 the refund's columns apply on an earlier schema with orders in it, and every order is without a refund", func(t *testing.T) {
+		var orders, without int
+		if err := pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE late_charge_refund_amount IS NULL AND late_charge_refunded_at IS NULL)
+			FROM orders`).Scan(&orders, &without); err != nil {
+			t.Fatal(err)
+		}
+		if orders != 2 || without != 2 {
+			t.Errorf("%d of %d orders are without a refund, want 2 of 2", without, orders)
+		}
+	})
 }
 
 // orderIndex returns whether the index of the orders due is valid, and its

@@ -98,6 +98,17 @@ type Order struct {
 	// TraceParent is the trace context of the checkout that created the
 	// order; empty for an order stored before it was kept.
 	TraceParent string
+	// LateChargeRefund is nil unless the order's cancelled payment was
+	// charged after all and refunded.
+	LateChargeRefund *LateChargeRefund
+}
+
+// LateChargeRefund is the refund of a charge the provider made after
+// confirming that the order's payment was cancelled (D51).
+type LateChargeRefund struct {
+	Amount int64
+	// RefundedAt is when payment-api learnt that the refund was confirmed.
+	RefundedAt time.Time
 }
 
 // Item is a requested quantity of a product.

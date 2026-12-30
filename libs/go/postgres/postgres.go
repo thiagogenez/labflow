@@ -4,6 +4,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
@@ -174,4 +176,35 @@ func MigrateFromEnv(ctx context.Context, service string, migrations ...Migration
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return Migrate(ctx, dsn, logging.New(os.Stdout, service, slog.LevelInfo), migrations...)
+}
+
+// Unavailable reports whether the error of a database call means that the
+// database could not be reached or could not answer now, and not that the
+// statement or its data is at fault. A caller that can wait, such as an
+// event consumer, tries again later on the first kind and gives up on the
+// second. An error that carries no server error is the first kind: a failed
+// connection, a closed pool, a deadline or a cancellation. A server error is
+// the first kind when its SQLSTATE class is 08 (connection), 28 (refused
+// credentials, as after a password rotation), 40 (serialization failure,
+// deadlock), 53 (out of resources), 55 (lock not available), 57 (shutdown,
+// cancelled statement) or 58 (system error), or when it is 25006, a
+// read-only transaction, as on a demoted primary. A row that cannot be read
+// into its destination is the second kind, although no server error says
+// so: every retry would fail alike.
+func Unavailable(err error) bool {
+	if scan := (pgx.ScanArgError{}); err == nil || errors.As(err, &scan) {
+		return false
+	}
+	var server *pgconn.PgError
+	if !errors.As(err, &server) {
+		return true
+	}
+	if len(server.Code) < 2 {
+		return false
+	}
+	switch server.Code[:2] {
+	case "08", "28", "40", "53", "55", "57", "58":
+		return true
+	}
+	return server.Code == "25006"
 }

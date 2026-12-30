@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/url"
@@ -11,13 +13,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/thiagogenez/labflow/libs/go/config"
+	"github.com/thiagogenez/labflow/libs/go/httpserver"
 	"github.com/thiagogenez/labflow/libs/go/pgtest"
 	"github.com/thiagogenez/labflow/libs/go/postgres"
+	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
+	"github.com/thiagogenez/labflow/libs/go/rabbitmqtest"
+	"github.com/thiagogenez/labflow/services/order-api/internal/order"
 	"github.com/thiagogenez/labflow/services/order-api/migrations"
 )
 
-func TestMain(m *testing.M) { os.Exit(pgtest.Main(m)) }
+func TestMain(m *testing.M) {
+	os.Exit(rabbitmqtest.Main(func() int { return pgtest.Main(m) }))
+}
 
 func TestGiveUpTime(t *testing.T) {
 	const name, refusal = "PAYMENT_GIVE_UP_AFTER", "PAYMENT_GIVE_UP_AFTER must be at least 1m"
@@ -65,42 +75,12 @@ func TestServeReturnsWhenTheServerCannotStart(t *testing.T) {
 	if err := postgres.Migrate(t.Context(), dsn, slog.New(slog.DiscardHandler), migrations.All...); err != nil {
 		t.Fatal(err)
 	}
-	db, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	password, _ := db.User.Password()
-	db.User = url.User(db.User.Username())
-	dir := t.TempDir()
-	for name, value := range map[string]string{
-		"db": password, "rabbitmq": "unused", "token-key": base64.StdEncoding.EncodeToString(make([]byte, 32)),
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = taken.Close() })
-	for name, value := range map[string]string{
-		"HTTP_ADDR":              taken.Addr().String(),
-		"SHUTDOWN_DELAY":         "1ms",
-		"LOG_LEVEL":              "error",
-		"OTEL_TRACES_EXPORTER":   "none",
-		"DATABASE_URL":           db.String(),
-		"DATABASE_PASSWORD_FILE": filepath.Join(dir, "db"),
-		"PAYMENT_API_URL":        "http://127.0.0.1:1",
-		"SHIPPING_API_URL":       "http://127.0.0.1:1",
-		"FLAT_RATES_FILE":        "flat-rates.json",
-		"ORDER_TOKEN_KEY_FILE":   filepath.Join(dir, "token-key"),
-		"BROKER":                 "rabbitmq",
-		"RABBITMQ_URL":           "amqp://order-api@127.0.0.1:1/labflow",
-		"RABBITMQ_PASSWORD_FILE": filepath.Join(dir, "rabbitmq"),
-	} {
-		t.Setenv(name, value)
-	}
+	configure(t, dsn, taken.Addr().String(), "amqp://order-api:unused@127.0.0.1:1/labflow")
 	returned := make(chan error, 1)
 	go func() { returned <- serve(t.Context()) }()
 	select {
@@ -111,4 +91,155 @@ func TestServeReturnsWhenTheServerCannotStart(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("serve did not return after the HTTP server failed to start")
 	}
+}
+
+// configure sets serve's environment for a database, an HTTP address and a
+// broker, each given as a URL with its password, which goes to a secret file
+// as the service requires.
+func configure(t *testing.T, dsn, httpAddr, broker string) {
+	t.Helper()
+	dir := t.TempDir()
+	secret := func(name, raw string) (withoutPassword, file string) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		password, _ := u.User.Password()
+		u.User = url.User(u.User.Username())
+		file = filepath.Join(dir, name)
+		if err := os.WriteFile(file, []byte(password), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return u.String(), file
+	}
+	db, dbPassword := secret("db", dsn)
+	rabbit, rabbitPassword := secret("rabbitmq", broker)
+	tokenKey := filepath.Join(dir, "token-key")
+	if err := os.WriteFile(tokenKey, []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{
+		"HTTP_ADDR":              httpAddr,
+		"SHUTDOWN_DELAY":         "1ms",
+		"LOG_LEVEL":              "error",
+		"OTEL_TRACES_EXPORTER":   "none",
+		"DATABASE_URL":           db,
+		"DATABASE_PASSWORD_FILE": dbPassword,
+		"PAYMENT_API_URL":        "http://127.0.0.1:1",
+		"SHIPPING_API_URL":       "http://127.0.0.1:1",
+		"FLAT_RATES_FILE":        "flat-rates.json",
+		"ORDER_TOKEN_KEY_FILE":   tokenKey,
+		"BROKER":                 "rabbitmq",
+		"RABBITMQ_URL":           rabbit,
+		"RABBITMQ_PASSWORD_FILE": rabbitPassword,
+	} {
+		t.Setenv(name, value)
+	}
+}
+
+// The running service consumes its queue: an event payment-api publishes for
+// an order that failed for lack of confirmation ends as a refund recorded on
+// that order.
+func TestServeRecordsALateChargeRefundFromItsQueue(t *testing.T) {
+	t.Run("LCO-02 an event payment-api publishes is recorded on its order by the running service", func(t *testing.T) {
+		dsn := pgtest.NewDSN(t)
+		if err := postgres.Migrate(t.Context(), dsn, slog.New(slog.DiscardHandler), migrations.All...); err != nil {
+			t.Fatal(err)
+		}
+		pool, err := postgres.Connect(t.Context(), dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		orderID := uuid.Must(uuid.NewV7()).String()
+		if _, err := pool.Exec(t.Context(), `INSERT INTO orders (id, idempotency_key, request_hash, status, email, first_name, last_name,
+				address_line1, address_line2, postal_code, city, country,
+				shipping_zone, shipping_speed, shipping_rate_source, shipping_net, shipping_tax, shipping_gross,
+				net_total, tax_total, gross_total, payment_token)
+			VALUES ($1::uuid, $1::text, '\x00', 'payment_failed', 'ada@example.com', 'Ada', 'Lovelace', 'Musterstraße 1', '', '10115', 'Berlin', 'DE',
+				'DE', 'standard', 'flat_rate', 496, 94, 590, 496, 94, 590, 'tok_test')`, orderID); err != nil {
+			t.Fatal(err)
+		}
+		rabbitmqtest.Purge(t, service)
+		configure(t, dsn, "127.0.0.1:0", rabbitmqtest.URL(t, service))
+		start(t)
+
+		eventID := uuid.Must(uuid.NewV7()).String()
+		body := fmt.Sprintf(`{"specversion":"1.0","id":%q,"source":"/payment-api","type":%q,"subject":%q,"time":%q,
+			"datacontenttype":"application/json","traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-7a085853722dc6d2-01",
+			"data":{"order_id":%q,"amount":590,"currency":"EUR"}}`,
+			eventID, order.TypePaymentLateChargeRefunded, orderID, time.Now().UTC().Format(time.RFC3339), orderID)
+		publisher := rabbitmq.NewPublisher(rabbitmqtest.URL(t, "payment-api"), "test")
+		t.Cleanup(publisher.Close)
+		if err := publisher.Publish(t.Context(), []rabbitmq.Message{{ID: eventID, RoutingKey: order.TypePaymentLateChargeRefunded, Body: []byte(body)}})[0]; err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			var amount *int64
+			if err := pool.QueryRow(t.Context(), `SELECT late_charge_refund_amount FROM orders WHERE id = $1`, orderID).Scan(&amount); err != nil {
+				t.Fatal(err)
+			}
+			if amount != nil && *amount == 590 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the order holds the refund amount %v after 15 seconds, want 590", amount)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+}
+
+// The consumer never gates the service: with no broker to reach, the
+// consumer keeps trying to connect and the service still answers ready, so
+// checkout goes on.
+func TestServeIsReadyWithoutABroker(t *testing.T) {
+	t.Run("LCO-20 with the broker unreachable the service is ready and its consumer keeps trying", func(t *testing.T) {
+		dsn := pgtest.NewDSN(t)
+		if err := postgres.Migrate(t.Context(), dsn, slog.New(slog.DiscardHandler), migrations.All...); err != nil {
+			t.Fatal(err)
+		}
+		free, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := free.Addr().String()
+		_ = free.Close() // the service takes the port just freed
+		configure(t, dsn, addr, "amqp://order-api:unused@127.0.0.1:1/labflow")
+		start(t) // and, when the test ends, the consumer stops trying
+		deadline := time.Now().Add(10 * time.Second)
+		for httpserver.Probe(t.Context(), addr) != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("the service is not ready after 10 seconds: %v", httpserver.Probe(t.Context(), addr))
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		// Longer than the consumer's first wait: the service is still ready.
+		time.Sleep(1500 * time.Millisecond)
+		if err := httpserver.Probe(t.Context(), addr); err != nil {
+			t.Errorf("the service stopped being ready: %v", err)
+		}
+	})
+}
+
+// start runs the service with the environment configure set. When the test
+// ends it stops the service, which must then return, without an error,
+// within 30 seconds.
+func start(t *testing.T) {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	returned := make(chan error, 1)
+	go func() { returned <- serve(ctx) }()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case err := <-returned:
+			if err != nil {
+				t.Errorf("serve returned %v", err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Error("serve did not return after its context ended")
+		}
+	})
 }

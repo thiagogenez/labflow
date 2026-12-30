@@ -159,6 +159,35 @@ func TestPaymentAPIPublishesOnlyPaymentEvents(t *testing.T) {
 	}
 }
 
+// order-api consumes payment-api's events from its own queue, and may read
+// no other: not email-worker's, whose messages carry customers' contacts,
+// and no dead-letter queue, which a person redrives (D44, D62).
+func TestOrderAPIConsumesOnlyFromItsQueue(t *testing.T) {
+	t.Run("LCO-01 the user order-api consumes from the order-api queue and from no other", func(t *testing.T) {
+		conn, err := amqp.Dial(rabbitmqtest.URL(t, "order-api"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		consume := func(queue string) error {
+			ch, err := conn.Channel() // a refusal closes the channel
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ch.Consume(queue, "", false, false, false, false, nil)
+			return err
+		}
+		if err := consume(orderQueue); err != nil {
+			t.Fatalf("consuming from %s: %v", orderQueue, err)
+		}
+		for _, other := range []string{queue, deadLetter, orderDeadLetter} {
+			if err := consume(other); err == nil || !strings.Contains(err.Error(), "ACCESS_REFUSED") {
+				t.Errorf("consuming from %s: %v, want ACCESS_REFUSED", other, err)
+			}
+		}
+	})
+}
+
 // A full queue refuses new messages, so the relay keeps them in the outbox
 // instead of losing them. A quorum queue accepts the messages already in
 // flight when it fills, so the test fills it first and then expects a
@@ -306,10 +335,23 @@ func TestDefinitionsPolicies(t *testing.T) {
 			"overflow": "reject-publish", "max-length": 100000.0, "delivery-limit": 5.0, "message-ttl": week}
 		want[dead] = map[string]any{"overflow": "reject-publish", "max-length": 100000.0, "message-ttl": week}
 	}
+	// order-api's queue alone has RabbitMQ's delayed retry: an event that
+	// arrives before its order failed waits there, 1 to 5 minutes at a time.
+	want[orderQueue]["delayed-retry-type"] = "failed"
+	want[orderQueue]["delayed-retry-min"] = 60000.0
+	want[orderQueue]["delayed-retry-max"] = 300000.0
 	for _, q := range queues {
-		if !reflect.DeepEqual(q.Definition, want[q.Name]) {
-			t.Errorf("%s policy = %v, want %v", q.Name, q.Definition, want[q.Name])
+		// RabbitMQ waits the minimum times the delivery count, up to the
+		// maximum: 1, 2, 3, 4 and 5 minutes, and the limit ends it there.
+		name := q.Name + " has the policy its consumer relies on"
+		if q.Name == orderQueue {
+			name = "LCO-12 the order-api queue redelivers a failed delivery 1 minute later, then 2, 3, 4 and 5, and dead-letters the sixth failure"
 		}
+		t.Run(name, func(t *testing.T) {
+			if !reflect.DeepEqual(q.Definition, want[q.Name]) {
+				t.Errorf("%s policy = %v, want %v", q.Name, q.Definition, want[q.Name])
+			}
+		})
 		delete(want, q.Name)
 	}
 	if len(want) > 0 {
