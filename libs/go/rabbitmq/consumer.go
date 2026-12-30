@@ -3,6 +3,7 @@ package rabbitmq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -16,10 +17,13 @@ const (
 	handleTimeout = 15 * time.Second
 )
 
-// Handler processes the body of one message. When it returns nil the message
-// is acknowledged; when it returns an error the message goes back to its
-// queue as a failed delivery, which counts towards the queue's delivery
-// limit.
+// Handler processes the body of one message. What it returns decides what
+// becomes of the message:
+//
+//   - nil: it is acknowledged;
+//   - Reject: it can never be processed, and goes to the dead-letter queue;
+//   - any other error: it goes back to its queue as a failed delivery, which
+//     counts towards the queue's delivery limit.
 type Handler func(ctx context.Context, body []byte) error
 
 // Consumer consumes one queue, one message at a time, on a connection of its
@@ -87,9 +91,13 @@ func (c *Consumer) settle(ctx context.Context, d amqp.Delivery) {
 	handling, cancel := context.WithTimeout(context.WithoutCancel(ctx), handleTimeout)
 	err := c.handle(handling, d.Body)
 	cancel()
-	if err == nil {
+	switch {
+	case err == nil:
 		err = d.Ack(false)
-	} else {
+	case errors.Is(err, ErrReject):
+		c.log.WarnContext(ctx, "rejected a message", "queue", c.queue, "reason", err)
+		err = d.Reject(false)
+	default:
 		c.log.ErrorContext(ctx, "failed to process a message", "queue", c.queue, "error", err)
 		err = d.Reject(true)
 	}
@@ -98,3 +106,12 @@ func (c *Consumer) settle(ctx context.Context, d amqp.Delivery) {
 		c.log.WarnContext(ctx, "could not settle a message", "queue", c.queue, "error", err)
 	}
 }
+
+// ErrReject marks a handler's answer that the message can never be
+// processed.
+var ErrReject = errors.New("message rejected")
+
+// Reject is a handler's answer for a message that can never be processed,
+// such as one that cannot be read: the consumer rejects it, and the queue's
+// policy sends it to the dead-letter queue.
+func Reject(reason string) error { return fmt.Errorf("%w: %s", ErrReject, reason) }

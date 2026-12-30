@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/thiagogenez/labflow/libs/go/outbox"
+	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
 )
 
 // TypePaymentLateChargeRefunded is the CloudEvents type of payment-api's
@@ -35,6 +36,41 @@ type lateChargeRefunded struct {
 	} `json:"data"`
 }
 
+const (
+	// maxEventAge is how long after its time an event is still processed
+	// (D64).
+	maxEventAge = 7 * 24 * time.Hour
+	// maxEventAmount is the largest amount an event may carry: 2^53 - 1, the
+	// largest integer every JSON parser reads exactly (RFC 7493).
+	maxEventAmount = 1<<53 - 1
+)
+
+// check returns the event's amount and time, or why the event can never be
+// processed: everything that needs no database to tell. A currency other
+// than the shop's is an amount that is not the order's total.
+func (e *lateChargeRefunded) check(unreadable error) (amount int64, at time.Time, reason string) {
+	if unreadable != nil {
+		return 0, time.Time{}, "the message is not a readable event"
+	}
+	amount, err := strconv.ParseInt(string(e.Data.Amount), 10, 64)
+	at, timeErr := time.Parse(time.RFC3339, e.Time)
+	switch {
+	case e.Type != TypePaymentLateChargeRefunded:
+		reason = "order-api handles no event of this type"
+	case !canonicalUUID(e.ID):
+		reason = "the event ID is not a UUID in its canonical spelling"
+	case !canonicalUUIDv7(e.Data.OrderID):
+		reason = "the order ID is not one order-api issues"
+	case err != nil || amount < 1 || amount > maxEventAmount:
+		reason = "the amount is not an integer from 1 to 2^53 - 1"
+	case e.Data.Currency != currency:
+		reason = "the currency is not the order's"
+	case timeErr != nil:
+		reason = "the event has no valid time"
+	}
+	return amount, at, reason
+}
+
 // HandleEvent handles one message of order-api's queue: payment-api's event
 // for a refunded late charge. It records the refund on the order and writes
 // order-api's own event of it, which carries the customer's contact. It runs
@@ -48,16 +84,16 @@ func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 			attribute.String("messaging.system", "rabbitmq"), attribute.String("messaging.operation.type", "process"),
 			attribute.String("messaging.message.id", e.ID), attribute.String("cloudevents.event_type", e.Type)))
 	defer span.End()
-	if unreadable != nil {
-		return fmt.Errorf("unreadable event: %w", unreadable)
+	fields := []any{"event_id", e.ID, "event_type", e.Type, "subject", e.Subject}
+	amount, refundedAt, reason := e.check(unreadable)
+	if reason != "" {
+		s.log.WarnContext(ctx, "late charge refund rejected", append(fields, "reason", reason)...)
+		return rabbitmq.Reject(reason)
 	}
-	amount, err := strconv.ParseInt(string(e.Data.Amount), 10, 64)
-	if err != nil {
-		return fmt.Errorf("event %s has no whole amount", e.ID)
-	}
-	refundedAt, err := time.Parse(time.RFC3339, e.Time)
-	if err != nil {
-		return fmt.Errorf("event %s has no time", e.ID)
+	// Processing ends 7 days after the event's time (D64).
+	if s.now().Sub(refundedAt) > maxEventAge {
+		s.log.WarnContext(ctx, "skipped an event older than 7 days", fields...)
+		return nil
 	}
 	var relayed string
 	verdict, err := s.store.RecordLateChargeRefund(ctx, e.Data.OrderID, amount, refundedAt, func(c Customer) (outbox.Event, error) {
@@ -68,7 +104,6 @@ func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 	if err != nil {
 		return err
 	}
-	fields := []any{"event_id", e.ID, "event_type", e.Type, "subject", e.Subject}
 	switch verdict {
 	case refundRecorded:
 		s.log.InfoContext(ctx, "late charge refund recorded", append(fields, "relayed_event_id", relayed)...)
@@ -76,6 +111,10 @@ func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 	case refundDuplicate:
 		s.log.InfoContext(ctx, "late charge refund already recorded", fields...)
 		return nil
+	case refundRefused:
+		const reason = "the refund is not this order's: no such order, one that is paid or failed by a decline, or another amount"
+		s.log.WarnContext(ctx, "late charge refund rejected", append(fields, "reason", reason)...)
+		return rabbitmq.Reject(reason)
 	}
 	return fmt.Errorf("the refund of event %s was not recorded", e.ID)
 }

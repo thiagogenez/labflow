@@ -252,6 +252,14 @@ func canonicalUUIDv7(s string) bool {
 	return err == nil && u.String() == s && u.Version() == 7 && u.Variant() == uuid.RFC4122
 }
 
+// canonicalUUID reports whether s is a UUID of any version in its canonical
+// spelling, lowercase and hyphenated: uuid.Parse alone also reads a URN,
+// braces and bare hexadecimal.
+func canonicalUUID(s string) bool {
+	u, err := uuid.Parse(s)
+	return err == nil && u.String() == s
+}
+
 // text checks a customer-supplied string: length in characters, no control
 // characters (AGENTS.md).
 func text(s string, minLen, maxLen int) bool {

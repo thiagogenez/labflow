@@ -3,6 +3,7 @@ package order
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"reflect"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
 )
 
 // failedOrder checks out an order whose payment never settles and is found
@@ -243,6 +246,124 @@ func TestLateChargeRefundIsRelayedOnce(t *testing.T) {
 		}
 		if amount, _ := a.recordedRefund(t, id); amount == nil || len(a.relayed(t, id)) != 1 {
 			t.Fatalf("refund recorded: %t, with %d events; want one refund and 1 event", amount != nil, len(a.relayed(t, id)))
+		}
+	})
+}
+
+func TestLateChargeRefundThatCanNeverApplyIsRejected(t *testing.T) {
+	settled := func(read func(string) (int, string)) func(*testing.T, *testAPI) string {
+		return func(t *testing.T, a *testAPI) string {
+			id := pendingOrder(t, a)
+			a.pay.reading(read)
+			a.at(t, id, 15*time.Second)
+			a.svc.Reconcile(t.Context())
+			return id
+		}
+	}
+	for _, tt := range []struct {
+		name   string
+		order  func(*testing.T, *testAPI) string
+		change func(envelope, data map[string]any)
+	}{
+		{"LCO-13 an order order-api does not have", func(*testing.T, *testAPI) string { return uuid.Must(uuid.NewV7()).String() }, nil},
+		{"LCO-13 a paid order", settled(payment("succeeded", orderTotal)), nil},
+		{"LCO-13 a failed order that has a decline code", settled(failedPayment), nil},
+		{"LCO-13 an amount that is not the order's total", failedOrder, func(_, data map[string]any) { data["amount"] = orderTotal + 1 }},
+		{"LCO-13 a currency that is not EUR", failedOrder, func(_, data map[string]any) { data["currency"] = "USD" }},
+	} {
+		t.Run(tt.name+" is rejected at once and nothing is recorded", func(t *testing.T) {
+			a := newAPI(t)
+			id := tt.order(t, a)
+			err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, tt.change))
+			if !errors.Is(err, rabbitmq.ErrReject) {
+				t.Fatalf("HandleEvent answered %v, want a rejection", err)
+			}
+			if n := a.count(t, `SELECT count(*) FROM orders WHERE late_charge_refunded_at IS NOT NULL`) + len(a.relayed(t, id)); n != 0 {
+				t.Fatalf("%d refunds or events were written for a rejected event", n)
+			}
+		})
+	}
+}
+
+func TestLateChargeRefundEventIsCheckedBeforeTheDatabase(t *testing.T) {
+	const canonical = "01a2885e-9c1f-7d3a-b4c2-6f0e1d2c3b4a"
+	for name, change := range map[string]func(envelope, data map[string]any){
+		"another type":                                    func(e, _ map[string]any) { e["type"] = TypeOrderPlaced },
+		"no type":                                         func(e, _ map[string]any) { delete(e, "type") },
+		"an event ID that is no UUID":                     func(e, _ map[string]any) { e["id"] = "not-a-uuid" },
+		"an event ID as a URN":                            func(e, _ map[string]any) { e["id"] = "urn:uuid:" + canonical },
+		"an event ID in upper case":                       func(e, _ map[string]any) { e["id"] = strings.ToUpper(canonical) },
+		"an event ID without hyphens":                     func(e, _ map[string]any) { e["id"] = strings.ReplaceAll(canonical, "-", "") },
+		"an event ID that is a number":                    func(e, _ map[string]any) { e["id"] = 7 },
+		"an order ID that is no UUID":                     func(_, d map[string]any) { d["order_id"] = "not-a-uuid" },
+		"an order ID in braces":                           func(_, d map[string]any) { d["order_id"] = "{" + canonical + "}" },
+		"an order ID of a version order-api never issues": func(_, d map[string]any) { d["order_id"] = uuid.NewString() },
+		"no order ID":                                     func(_, d map[string]any) { delete(d, "order_id") },
+		"an amount in a string":                           func(_, d map[string]any) { d["amount"] = "13240" },
+		"an amount with a fraction":                       func(_, d map[string]any) { d["amount"] = 13240.5 },
+		"an amount of zero":                               func(_, d map[string]any) { d["amount"] = 0 },
+		"a negative amount":                               func(_, d map[string]any) { d["amount"] = -13240 },
+		"an amount above 2^53 - 1":                        func(_, d map[string]any) { d["amount"] = json.RawMessage("9007199254740992") },
+		"an amount with an exponent":                      func(_, d map[string]any) { d["amount"] = json.RawMessage("1.324e4") },
+		"an amount written 13240.0":                       func(_, d map[string]any) { d["amount"] = json.RawMessage("13240.0") },
+		"no amount":                                       func(_, d map[string]any) { delete(d, "amount") },
+		"no time":                                         func(e, _ map[string]any) { delete(e, "time") },
+		"a time that is no RFC 3339 time":                 func(e, _ map[string]any) { e["time"] = "yesterday" },
+		"no data":                                         func(e, _ map[string]any) { delete(e, "data") },
+	} {
+		t.Run("LCO-14 "+name+" is rejected before the database", func(t *testing.T) {
+			a := newAPI(t)
+			body := refundEvent(t, a, failedOrder(t, a), change)
+			a.pool.Close() // any use of the database now fails, and not as a rejection
+			if err := a.svc.HandleEvent(t.Context(), body); !errors.Is(err, rabbitmq.ErrReject) {
+				t.Fatalf("HandleEvent answered %v, want a rejection", err)
+			}
+		})
+	}
+	t.Run("LCO-14 a body that is not JSON is rejected before the database", func(t *testing.T) {
+		a := newAPI(t)
+		a.pool.Close()
+		if err := a.svc.HandleEvent(t.Context(), []byte("\x00not json")); !errors.Is(err, rabbitmq.ErrReject) {
+			t.Fatalf("HandleEvent answered %v, want a rejection", err)
+		}
+	})
+	t.Run("LCO-14 an event ID of another UUID version, in canonical spelling, is taken", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		if err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, func(e, _ map[string]any) { e["id"] = uuid.NewString() })); err != nil {
+			t.Fatalf("HandleEvent: %v", err)
+		}
+		if amount, _ := a.recordedRefund(t, id); amount == nil {
+			t.Fatal("the refund was not recorded")
+		}
+	})
+}
+
+func TestLateChargeRefundEventOlderThanSevenDaysIsSkipped(t *testing.T) {
+	const week = 7 * 24 * time.Hour
+	at := func(a *testAPI, age time.Duration) func(envelope, data map[string]any) {
+		return func(e, _ map[string]any) {
+			e["time"] = a.clock.now().Add(-age).UTC().Format("2006-01-02T15:04:05.000Z")
+		}
+	}
+	t.Run("LCO-15 an event older than 7 days is acknowledged and records nothing", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		if err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, at(a, week+time.Minute))); err != nil {
+			t.Fatalf("HandleEvent answered %v, want the event acknowledged", err)
+		}
+		if amount, _ := a.recordedRefund(t, id); amount != nil || len(a.relayed(t, id)) != 0 {
+			t.Fatalf("refund recorded: %t, with %d events; want nothing for an expired event", amount != nil, len(a.relayed(t, id)))
+		}
+	})
+	t.Run("LCO-15 an event a minute short of 7 days old is still recorded", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		if err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, at(a, week-time.Minute))); err != nil {
+			t.Fatal(err)
+		}
+		if amount, _ := a.recordedRefund(t, id); amount == nil {
+			t.Fatal("the refund was not recorded")
 		}
 	})
 }
