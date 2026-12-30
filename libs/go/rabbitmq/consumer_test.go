@@ -130,3 +130,61 @@ func TestConsumerDeadLettersWhatItsHandlerRejects(t *testing.T) {
 		}
 	})
 }
+
+// delayedRetry gives the queue a policy of the shape the order-api queue
+// has, with delays in milliseconds short enough for a test, until the test
+// ends.
+func delayedRetry(t *testing.T, queue string, minDelay, maxDelay, limit int) {
+	t.Helper()
+	definition := fmt.Sprintf(`{"delayed-retry-type":"failed","delayed-retry-min":%d,"delayed-retry-max":%d,"delivery-limit":%d}`, minDelay, maxDelay, limit)
+	rabbitmqtest.Exec(t, "rabbitmqctl", "set_policy", "-p", rabbitmqtest.Vhost, "--apply-to", "quorum_queues", queue, "^"+queue+"$", definition)
+	t.Cleanup(func() { rabbitmqtest.Exec(t, "rabbitmqctl", "clear_policy", "-p", rabbitmqtest.Vhost, queue) })
+}
+
+func TestConsumerLeavesTheWaitToTheQueue(t *testing.T) {
+	t.Run("LCO-12 a message answered Later is redelivered after the policy's growing delays and dead-lettered past its limit", func(t *testing.T) {
+		queue := testQueue(t)
+		delayedRetry(t, queue, 300, 600, 2)
+		at := make(chan time.Time, 10)
+		consume(t, queue, func(context.Context, []byte) error {
+			at <- time.Now()
+			return rabbitmq.Later("not yet")
+		})
+		send(t, queue, "early")
+		d := rabbitmqtest.Get(t, queue+deadLetterSuffix)
+		if string(d.Body) != "early" || d.Headers["x-first-death-reason"] != "delivery_limit" || len(at) != 3 {
+			t.Fatalf("dead-lettered %q for %v after %d deliveries; want early, delivery_limit, 3 (the first and 2 more)",
+				d.Body, d.Headers["x-first-death-reason"], len(at))
+		}
+		first, second, third := <-at, <-at, <-at
+		// 300 ms after the first failure, then 600 ms: twice the minimum, the maximum too.
+		if a, b := second.Sub(first), third.Sub(second); a < 280*time.Millisecond || b < 580*time.Millisecond || a > b {
+			t.Errorf("redelivered after %s and %s, want at least 300 ms and then 600 ms", a, b)
+		}
+	})
+
+	t.Run("LCO-11 while a message waits for its redelivery the next one is handled", func(t *testing.T) {
+		queue := testQueue(t)
+		delayedRetry(t, queue, 1500, 1500, 5)
+		got := make(chan string, 10)
+		consume(t, queue, func(_ context.Context, body []byte) error {
+			got <- string(body)
+			if string(body) == "waits" {
+				return rabbitmq.Later("not yet")
+			}
+			return nil
+		})
+		send(t, queue, "waits")
+		if first := receive(t, got); first != "waits" {
+			t.Fatalf("handled %q first, want waits", first)
+		}
+		sent := time.Now()
+		send(t, queue, "next")
+		if second, after := receive(t, got), time.Since(sent); second != "next" || after > time.Second {
+			t.Fatalf("handled %q %s after it was sent; want next, well within the other's 1.5 s wait", second, after)
+		}
+		if third := receive(t, got); third != "waits" {
+			t.Fatalf("handled %q third, want waits again", third)
+		}
+	})
+}

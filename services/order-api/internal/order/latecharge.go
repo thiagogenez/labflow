@@ -111,6 +111,11 @@ func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 	case refundDuplicate:
 		s.log.InfoContext(ctx, "late charge refund already recorded", fields...)
 		return nil
+	case refundPending:
+		// The order's failure is not recorded yet: the queue's policy brings
+		// the event back, after a minute at first.
+		s.log.InfoContext(ctx, "late charge refund waits for its order to fail", fields...)
+		return rabbitmq.Later("the order is still pending")
 	case refundRefused:
 		const reason = "the refund is not this order's: no such order, one that is paid or failed by a decline, or another amount"
 		s.log.WarnContext(ctx, "late charge refund rejected", append(fields, "reason", reason)...)

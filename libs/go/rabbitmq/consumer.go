@@ -22,8 +22,10 @@ const (
 //
 //   - nil: it is acknowledged;
 //   - Reject: it can never be processed, and goes to the dead-letter queue;
-//   - any other error: it goes back to its queue as a failed delivery, which
-//     counts towards the queue's delivery limit.
+//   - Later: it cannot be processed yet, and goes back to its queue as a
+//     failed delivery, for the queue's policy to deliver again;
+//   - any other error: a defect, and it goes back as a failed delivery too,
+//     which counts towards the queue's delivery limit.
 type Handler func(ctx context.Context, body []byte) error
 
 // Consumer consumes one queue, one message at a time, on a connection of its
@@ -97,6 +99,11 @@ func (c *Consumer) settle(ctx context.Context, d amqp.Delivery) {
 	case errors.Is(err, ErrReject):
 		c.log.WarnContext(ctx, "rejected a message", "queue", c.queue, "reason", err)
 		err = d.Reject(false)
+	case errors.Is(err, ErrLater):
+		// basic.reject, not basic.nack: RabbitMQ applies a queue's delayed
+		// retry and delivery limit to failed deliveries only.
+		c.log.InfoContext(ctx, "returned a message for a later delivery", "queue", c.queue, "reason", err)
+		err = d.Reject(true)
 	default:
 		c.log.ErrorContext(ctx, "failed to process a message", "queue", c.queue, "error", err)
 		err = d.Reject(true)
@@ -115,3 +122,15 @@ var ErrReject = errors.New("message rejected")
 // such as one that cannot be read: the consumer rejects it, and the queue's
 // policy sends it to the dead-letter queue.
 func Reject(reason string) error { return fmt.Errorf("%w: %s", ErrReject, reason) }
+
+// ErrLater marks a handler's answer that the message cannot be processed
+// yet.
+var ErrLater = errors.New("message returned for a later delivery")
+
+// Later is a handler's answer for a message that cannot be processed yet,
+// such as an event that arrived before what it depends on. The consumer
+// returns it as a failed delivery and takes the next message; when it comes
+// back, and after how many returns it is dead-lettered, is the queue's
+// policy (delayed retry and delivery limit), which RabbitMQ applies to
+// failed deliveries only.
+func Later(reason string) error { return fmt.Errorf("%w: %s", ErrLater, reason) }

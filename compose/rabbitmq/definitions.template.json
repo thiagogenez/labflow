@@ -64,6 +64,9 @@
         "overflow": "reject-publish",
         "max-length": 100000,
         "delivery-limit": 5,
+        "delayed-retry-type": "failed",
+        "delayed-retry-min": 60000,
+        "delayed-retry-max": 300000,
         "message-ttl": 604800000
       }
     },

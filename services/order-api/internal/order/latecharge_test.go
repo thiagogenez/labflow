@@ -367,3 +367,27 @@ func TestLateChargeRefundEventOlderThanSevenDaysIsSkipped(t *testing.T) {
 		}
 	})
 }
+
+func TestLateChargeRefundForAPendingOrderWaits(t *testing.T) {
+	t.Run("LCO-10 an event for an order still pending records nothing and is returned for a later delivery", func(t *testing.T) {
+		a := newAPI(t)
+		id := pendingOrder(t, a)
+		body := refundEvent(t, a, id, nil)
+		if err := a.svc.HandleEvent(t.Context(), body); !errors.Is(err, rabbitmq.ErrLater) {
+			t.Fatalf("HandleEvent answered %v, want the event returned for later", err)
+		}
+		if amount, _ := a.recordedRefund(t, id); amount != nil || len(a.relayed(t, id)) != 0 || a.status(t, id) != StatusPendingPayment {
+			t.Fatalf("refund recorded: %t, %d events, order %s; want nothing on a pending order", amount != nil, len(a.relayed(t, id)), a.status(t, id))
+		}
+		// Once the order has failed, the same event is recorded.
+		a.pay.reading(cancelledPayment)
+		a.at(t, id, 15*time.Second)
+		a.svc.Reconcile(t.Context())
+		if err := a.svc.HandleEvent(t.Context(), body); err != nil {
+			t.Fatalf("HandleEvent after the order failed: %v", err)
+		}
+		if amount, _ := a.recordedRefund(t, id); amount == nil || len(a.relayed(t, id)) != 1 {
+			t.Fatalf("refund recorded: %t, with %d events; want it recorded with 1", amount != nil, len(a.relayed(t, id)))
+		}
+	})
+}
