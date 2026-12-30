@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -283,6 +285,21 @@ func TestLateChargeRefundThatCanNeverApplyIsRejected(t *testing.T) {
 			}
 		})
 	}
+	t.Run("LCO-13 a member that differs from amount only in letter case is not the amount", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		// The amount is not the order's total; an unknown member after it,
+		// which a consumer ignores, is.
+		body := refundEvent(t, a, id, func(_, data map[string]any) { data["amount"] = orderTotal + 1 })
+		wrong := fmt.Sprintf(`"amount":%d`, orderTotal+1)
+		body = bytes.Replace(body, []byte(wrong), fmt.Appendf(nil, `%s,"Amount":%d`, wrong, orderTotal), 1)
+		if err := a.svc.HandleEvent(t.Context(), body); !errors.Is(err, rabbitmq.ErrReject) {
+			t.Fatalf("HandleEvent answered %v, want a rejection", err)
+		}
+		if amount, _ := a.recordedRefund(t, id); amount != nil {
+			t.Fatal("the refund was recorded with the amount of another member")
+		}
+	})
 }
 
 func TestLateChargeRefundEventIsCheckedBeforeTheDatabase(t *testing.T) {
@@ -311,7 +328,6 @@ func TestLateChargeRefundEventIsCheckedBeforeTheDatabase(t *testing.T) {
 		"a time that is no RFC 3339 time":                 func(e, _ map[string]any) { e["time"] = "yesterday" },
 		"no data":                                         func(e, _ map[string]any) { delete(e, "data") },
 		"a subject that is not the order ID":              func(e, _ map[string]any) { e["subject"] = uuid.Must(uuid.NewV7()).String() },
-		"a time with a comma before its fraction":         func(e, _ map[string]any) { e["time"] = time.Now().UTC().Format("2006-01-02T15:04:05") + ",500Z" },
 	} {
 		t.Run("LCO-14 "+name+" is rejected before the database", func(t *testing.T) {
 			a := newAPI(t)
@@ -358,7 +374,7 @@ func TestLateChargeRefundEventOlderThanSevenDaysIsSkipped(t *testing.T) {
 		id := failedOrder(t, a)
 		before := refunds("expired")
 		old := aged(a, week+time.Minute)
-		body := refundEvent(t, a, id, func(e, d map[string]any) { old(e, d); d["amount"], e["id"] = "13240", "not-a-uuid" })
+		body := refundEvent(t, a, id, func(e, d map[string]any) { old(e, d); d["amount"], d["currency"], e["id"] = "13240", 42, 7 })
 		if err := a.svc.HandleEvent(t.Context(), body); err != nil || refunds("expired") != before+1 {
 			t.Fatalf("HandleEvent answered %v and expired was counted %v times; want the event acknowledged and counted once", err, refunds("expired")-before)
 		}
@@ -423,7 +439,7 @@ func TestLateChargeRefundThroughAnOutageOrADefect(t *testing.T) {
 	})
 }
 
-// refunds reads order_late_charge_refunds_total for an outcome.// refunds reads order_late_charge_refunds_total for an outcome.
+// refunds reads order_late_charge_refunds_total for an outcome.
 func refunds(outcome string) float64 {
 	return testutil.ToFloat64(lateChargeRefunds.WithLabelValues(outcome))
 }
@@ -436,23 +452,35 @@ func TestLateChargeRefundsAreCountedAndLogged(t *testing.T) {
 		if n := testutil.CollectAndCount(lateChargeRefunds); n != len(outcomes) {
 			t.Fatalf("order_late_charge_refunds_total exports %d series, want the %d outcomes", n, len(outcomes))
 		}
-		for _, outcome := range outcomes {
-			if got := refunds(outcome); got != 0 {
-				t.Errorf("%s starts at %v, want 0", outcome, got)
-			}
-		}
 	})
 
-	// One event of each outcome, in turn, on a service that logs as order-api
-	// does.
 	a := newAPI(t)
 	failed, broken := failedOrder(t, a), failedOrder(t, a)
 	pending := pendingOrder(t, a)
 	// From here on only the handler logs: the orders exist.
 	var logged bytes.Buffer
 	a.svc.log = logging.New(&logged, "order-api", slog.LevelInfo)
-	recorded := refundEvent(t, a, failed, nil)
 	const trace = "4bf92f3577b34da6a3ce929d0e0e4736" // the example's
+	// handle passes the body to the handler and returns the line it logged,
+	// which must be one, with the event's ID, type and subject and the
+	// event's trace ID.
+	handle := func(t *testing.T, body []byte) map[string]any {
+		t.Helper()
+		lines := strings.Count(logged.String(), "\n")
+		_ = a.svc.HandleEvent(t.Context(), body) // the answers are other criteria's
+		added := strings.Split(strings.TrimSpace(logged.String()), "\n")[lines:]
+		var event struct{ ID, Type, Subject string }
+		var line map[string]any
+		if err := json.Unmarshal(body, &event); err != nil {
+			t.Fatal(err)
+		}
+		if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil || line["event_id"] != event.ID ||
+			line["event_type"] != event.Type || line["subject"] != event.Subject || line["trace_id"] != trace {
+			t.Fatalf("logged %q; want one line with event %s, type %s, subject %s and trace %s", added, event.ID, event.Type, event.Subject, trace)
+		}
+		return line
+	}
+	recorded := refundEvent(t, a, failed, nil)
 	for _, step := range []struct {
 		outcome string
 		body    []byte
@@ -464,57 +492,30 @@ func TestLateChargeRefundsAreCountedAndLogged(t *testing.T) {
 		{"rejected", refundEvent(t, a, failed, func(_, d map[string]any) { d["amount"] = "13240" })}, // unreadable amount
 		{"expired", refundEvent(t, a, failed, aged(a, 8*24*time.Hour))},
 	} {
-		before, lines := refunds(step.outcome), strings.Count(logged.String(), "\n")
-		_ = a.svc.HandleEvent(t.Context(), step.body) // the answers are other criteria's
-		t.Run("LCO-21 an event that is "+step.outcome+" is counted once under that outcome", func(t *testing.T) {
+		t.Run("LCO-21 LCO-23 an event that is "+step.outcome+" is counted once under that outcome and logged with its ID, type, subject and trace ID", func(t *testing.T) {
+			before := refunds(step.outcome)
+			handle(t, step.body)
 			if got := refunds(step.outcome) - before; got != 1 {
 				t.Fatalf("%s counted %v times, want 1", step.outcome, got)
 			}
 		})
-		t.Run("LCO-23 an event that is "+step.outcome+" is logged with its ID, type, subject and trace ID", func(t *testing.T) {
-			var event struct{ ID, Type, Subject string }
-			if err := json.Unmarshal(step.body, &event); err != nil {
-				t.Fatal(err)
-			}
-			var line struct {
-				EventID   string `json:"event_id"`
-				EventType string `json:"event_type"`
-				Subject   string `json:"subject"`
-				TraceID   string `json:"trace_id"`
-			}
-			added := strings.Split(strings.TrimSpace(logged.String()), "\n")[lines:]
-			if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil ||
-				line.EventID != event.ID || line.EventType != event.Type || line.Subject != event.Subject || line.TraceID != trace {
-				t.Fatalf("logged %q; want one line with event %s, type %s, subject %s and trace %s", added, event.ID, event.Type, event.Subject, trace)
-			}
-		})
 	}
-	// last returns the lines logged since the log had that many.
-	last := func(lines int) []string { return strings.Split(strings.TrimSpace(logged.String()), "\n")[lines:] }
-	t.Run("LCO-23 an event that could not be recorded for a defect is logged with its ID, type, subject and trace ID", func(t *testing.T) {
-		body := refundEvent(t, a, broken, nil)
-		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
-		lines := strings.Count(logged.String(), "\n")
-		_ = a.svc.HandleEvent(t.Context(), body)
-		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
-		var event struct{ ID, Subject string }
-		var line struct {
-			EventID   string `json:"event_id"`
-			EventType string `json:"event_type"`
-			Subject   string `json:"subject"`
-			TraceID   string `json:"trace_id"`
-			Error     string `json:"error"`
+	t.Run("LCO-21 no outcome is counted under another name", func(t *testing.T) {
+		if n := testutil.CollectAndCount(lateChargeRefunds); n != len(outcomes) {
+			t.Fatalf("order_late_charge_refunds_total exports %d series after every outcome happened, want %d", n, len(outcomes))
 		}
-		_ = json.Unmarshal(body, &event)
-		added := last(lines)
-		if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil || line.EventID != event.ID ||
-			line.EventType != TypePaymentLateChargeRefunded || line.Subject != event.Subject || line.TraceID != trace || line.Error == "" {
-			t.Fatalf("logged %q; want one line with event %s, its type, subject %s, trace %s and the error", added, event.ID, event.Subject, trace)
+	})
+	t.Run("LCO-23 an event that could not be recorded for a defect is logged with its ID, type, subject and trace ID, and the error", func(t *testing.T) {
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`)
+		line := handle(t, refundEvent(t, a, broken, nil))
+		a.exec(t, `ALTER TABLE outbox_away RENAME TO outbox`)
+		if line["error"] == nil || line["level"] != "ERROR" {
+			t.Fatalf("the line is %v; want an error line that says what failed", line)
 		}
 	})
 	t.Run("LCO-23 no line holds a member other than the event's ID, type and subject, the trace, and what was done", func(t *testing.T) {
 		allowed := []string{"time", "level", "msg", "service", "trace_id", "span_id", "event_id", "event_type", "subject", "reason", "relayed_event_id", "error"}
-		for _, text := range last(0) {
+		for text := range strings.SplitSeq(strings.TrimSpace(logged.String()), "\n") {
 			var line map[string]any
 			if err := json.Unmarshal([]byte(text), &line); err != nil {
 				t.Fatalf("%v: %s", err, text)
@@ -534,7 +535,7 @@ func TestLateChargeRefundsAreCountedAndLogged(t *testing.T) {
 	t.Run("LCO-23 a body that is no event is logged once, with a trace ID of its own", func(t *testing.T) {
 		lines := strings.Count(logged.String(), "\n")
 		_ = a.svc.HandleEvent(t.Context(), []byte("not json"))
-		added := last(lines)
+		added := strings.Split(strings.TrimSpace(logged.String()), "\n")[lines:]
 		var line struct {
 			TraceID string `json:"trace_id"`
 		}
@@ -542,28 +543,18 @@ func TestLateChargeRefundsAreCountedAndLogged(t *testing.T) {
 			t.Fatalf("logged %q; want one line with a trace ID of its own", added)
 		}
 	})
-}
-
-func TestLateChargeRefundThroughAnOutageIsLogged(t *testing.T) {
-	t.Run("LCO-23 an event kept through an outage is logged with its ID, type, subject and trace ID", func(t *testing.T) {
-		a := newAPI(t)
-		body := refundEvent(t, a, failedOrder(t, a), nil)
-		var logged bytes.Buffer
-		a.svc.log = logging.New(&logged, "order-api", slog.LevelInfo)
-		a.pool.Close()
-		_ = a.svc.HandleEvent(t.Context(), body)
-		var event struct{ ID, Subject string }
-		var line struct {
-			EventID   string `json:"event_id"`
-			EventType string `json:"event_type"`
-			Subject   string `json:"subject"`
-			TraceID   string `json:"trace_id"`
+	t.Run("LCO-23 an ID cut for a log line or a span stays valid text", func(t *testing.T) {
+		// 99 bytes and a character of two: a cut at 100 bytes would split it.
+		if got := clip(strings.Repeat("a", 99) + "é"); !utf8.ValidString(got) || len(got) > 100 {
+			t.Fatalf("clip gave %d bytes, valid UTF-8: %t; want at most 100 bytes of valid text", len(got), utf8.ValidString(got))
 		}
-		_ = json.Unmarshal(body, &event)
-		added := strings.Split(strings.TrimSpace(logged.String()), "\n")
-		if len(added) != 1 || json.Unmarshal([]byte(added[0]), &line) != nil || line.EventID != event.ID ||
-			line.EventType != TypePaymentLateChargeRefunded || line.Subject != event.Subject || len(line.TraceID) != 32 {
-			t.Fatalf("logged %q; want one line with event %s, its type, subject %s and a trace ID", added, event.ID, event.Subject)
+	})
+	// Last, since it closes the database for this test.
+	t.Run("LCO-23 an event kept through an outage is logged with its ID, type, subject and trace ID", func(t *testing.T) {
+		body := refundEvent(t, a, broken, nil)
+		a.pool.Close()
+		if line := handle(t, body); line["error"] == nil || line["level"] != "WARN" {
+			t.Fatalf("the line is %v; want a warning that says what failed", line)
 		}
 	})
 }

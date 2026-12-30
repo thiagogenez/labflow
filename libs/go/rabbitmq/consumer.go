@@ -161,6 +161,7 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	lost := ch.NotifyClose(make(chan *amqp.Error, 1))
 	// One unacknowledged delivery at a time.
 	if err := ch.Qos(1, 0, false); err != nil {
 		return false, err
@@ -186,7 +187,7 @@ func (c *Consumer) consume(ctx context.Context) (subscribed bool, err error) {
 				c.stop(ctx, ch, deliveries)
 				return true, nil
 			}
-			c.settle(ctx, d)
+			c.settle(ctx, d, lost)
 		}
 	}
 }
@@ -216,8 +217,10 @@ func (c *Consumer) stop(ctx context.Context, ch *amqp.Channel, deliveries <-chan
 }
 
 // settle calls the handler, again and again through an outage, and tells the
-// broker what became of the delivery.
-func (c *Consumer) settle(ctx context.Context, d amqp.Delivery) {
+// broker what became of the delivery. lost tells that the channel closed:
+// the broker has then taken a held message back, and the consumer lets go of
+// it, so that it subscribes again and takes what it can handle.
+func (c *Consumer) settle(ctx context.Context, d amqp.Delivery, lost <-chan *amqp.Error) {
 	holding := holdingMessage.WithLabelValues(c.queue)
 	defer holding.Set(0)
 	var err error
@@ -235,6 +238,12 @@ func (c *Consumer) settle(ctx context.Context, d amqp.Delivery) {
 			// as a failed delivery.
 			c.settled(ctx, outcomeReturned, d.Nack(false, true))
 			return
+		}
+		select {
+		case reason := <-lost:
+			c.log.WarnContext(ctx, "lost the subscription while holding a message", "queue", c.queue, "error", reason)
+			return
+		default:
 		}
 	}
 	switch {
