@@ -269,6 +269,12 @@ func (s *Store) MarkFailed(ctx context.Context, orderID, declineCode string, e *
 	return changed && err == nil, err
 }
 
+// eventError is a failure to build an event inside a transaction: not the
+// database's, whatever it wraps.
+type eventError struct{ error }
+
+func (e eventError) Unwrap() error { return e.error }
+
 // refundVerdict is what RecordLateChargeRefund found the refund to be.
 type refundVerdict int
 
@@ -323,7 +329,7 @@ func (s *Store) RecordLateChargeRefund(ctx context.Context, orderID string, amou
 		}
 		e, err := event(customer)
 		if err != nil {
-			return err
+			return eventError{err}
 		}
 		if err := outbox.Write(ctx, tx, e); err != nil {
 			return err

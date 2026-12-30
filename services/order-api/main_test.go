@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/thiagogenez/labflow/libs/go/config"
+	"github.com/thiagogenez/labflow/libs/go/httpserver"
 	"github.com/thiagogenez/labflow/libs/go/pgtest"
 	"github.com/thiagogenez/labflow/libs/go/postgres"
 	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
@@ -199,6 +200,50 @@ func TestServeRecordsALateChargeRefundFromItsQueue(t *testing.T) {
 				t.Fatalf("the order holds the refund amount %v after 15 seconds, want 590", amount)
 			}
 			time.Sleep(100 * time.Millisecond)
+		}
+	})
+}
+
+// The consumer never gates the service: with no broker to reach, the
+// consumer keeps trying to connect and the service still answers ready, so
+// checkout goes on.
+func TestServeIsReadyWithoutABroker(t *testing.T) {
+	t.Run("LCO-20 with the broker unreachable the service is ready and its consumer keeps trying", func(t *testing.T) {
+		dsn := pgtest.NewDSN(t)
+		if err := postgres.Migrate(t.Context(), dsn, slog.New(slog.DiscardHandler), migrations.All...); err != nil {
+			t.Fatal(err)
+		}
+		free, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := free.Addr().String()
+		_ = free.Close() // the service takes the port just freed
+		configure(t, dsn, addr, "amqp://order-api:unused@127.0.0.1:1/labflow")
+		ctx, stop := context.WithCancel(t.Context())
+		returned := make(chan error, 1)
+		go func() { returned <- serve(ctx) }()
+		deadline := time.Now().Add(10 * time.Second)
+		for httpserver.Probe(ctx, addr) != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("the service is not ready after 10 seconds: %v", httpserver.Probe(ctx, addr))
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		// Longer than the consumer's first wait: it is still trying, and the
+		// service is still ready.
+		time.Sleep(1500 * time.Millisecond)
+		if err := httpserver.Probe(ctx, addr); err != nil {
+			t.Errorf("the service stopped being ready: %v", err)
+		}
+		stop()
+		select {
+		case err := <-returned:
+			if err != nil {
+				t.Errorf("serve returned %v", err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Error("serve did not return: its consumer did not stop trying")
 		}
 	})
 }

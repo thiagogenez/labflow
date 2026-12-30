@@ -3,6 +3,7 @@ package order
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/thiagogenez/labflow/libs/go/outbox"
+	"github.com/thiagogenez/labflow/libs/go/postgres"
 	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
 )
 
@@ -71,6 +73,17 @@ func (e *lateChargeRefunded) check(unreadable error) (amount int64, at time.Time
 	return amount, at, reason
 }
 
+// refundFailure turns a failure to record a refund into the consumer's
+// answer: an outage when the database could not be reached or could not
+// answer now, so the event is kept and handled again, and otherwise the
+// error itself, a defect.
+func refundFailure(err error) error {
+	if notTheDatabases := (eventError{}); !errors.As(err, &notTheDatabases) && postgres.Unavailable(err) {
+		return rabbitmq.Outage(err)
+	}
+	return err
+}
+
 // HandleEvent handles one message of order-api's queue: payment-api's event
 // for a refunded late charge. It records the refund on the order and writes
 // order-api's own event of it, which carries the customer's contact. It runs
@@ -102,7 +115,7 @@ func (s *Service) HandleEvent(ctx context.Context, body []byte) error {
 		return outbox.Event{ID: id, Topic: outboxTopic, AggregateID: e.Data.OrderID, Type: TypeOrderLateChargeRefunded, Payload: payload}, err
 	})
 	if err != nil {
-		return err
+		return refundFailure(err)
 	}
 	switch verdict {
 	case refundRecorded:

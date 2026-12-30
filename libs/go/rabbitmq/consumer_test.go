@@ -2,8 +2,11 @@ package rabbitmq_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,15 +19,16 @@ import (
 // testQueue declares a quorum queue of the test's own and the queue its
 // dead letters go to, both deleted when the test ends, and returns the first
 // one's name; the second is that name with ".dead-letter".
-func testQueue(t *testing.T) string {
+func testQueue(t *testing.T, more ...amqp.Table) string {
 	t.Helper()
 	name := fmt.Sprintf("test-%d", time.Now().UnixNano())
 	admin := rabbitmqtest.Admin(t)
-	for queue, args := range map[string]amqp.Table{
-		name + deadLetterSuffix: {"x-queue-type": "quorum"},
-		// Dead letters go through the default exchange, to the queue named.
-		name: {"x-queue-type": "quorum", "x-dead-letter-exchange": "", "x-dead-letter-routing-key": name + deadLetterSuffix},
-	} {
+	// Dead letters go through the default exchange, to the queue named.
+	main := amqp.Table{"x-queue-type": "quorum", "x-dead-letter-exchange": "", "x-dead-letter-routing-key": name + deadLetterSuffix}
+	for _, args := range more {
+		maps.Copy(main, args)
+	}
+	for queue, args := range map[string]amqp.Table{name + deadLetterSuffix: {"x-queue-type": "quorum"}, name: main} {
 		if _, err := admin.QueueDeclare(queue, true, false, false, false, args); err != nil {
 			t.Fatal(err)
 		}
@@ -53,11 +57,19 @@ func send(t *testing.T, queue, body string) {
 // ready returns how many messages wait on the queue, delivered to nobody.
 func ready(t *testing.T, queue string) int {
 	t.Helper()
-	q, err := rabbitmqtest.Admin(t).QueueDeclarePassive(queue, true, false, false, false, amqp.Table{"x-queue-type": "quorum"})
+	q, err := rabbitmqtest.Admin(t).QueueDeclarePassive(queue, true, false, false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return q.Messages
+}
+
+// empty fails the test unless the queue holds no message waiting.
+func empty(t *testing.T, queue string) {
+	t.Helper()
+	if n := ready(t, queue); n != 0 {
+		t.Errorf("%d messages wait on %s, want none", n, queue)
+	}
 }
 
 // consume runs a consumer on the queue, as the broker's administrator, until
@@ -66,7 +78,7 @@ func consume(t *testing.T, queue string, handle rabbitmq.Handler) (stop func()) 
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	c := rabbitmq.NewConsumer(rabbitmqtest.URL(t, "admin"), "test", queue, handle, slog.New(slog.DiscardHandler))
+	c := rabbitmq.NewConsumer(rabbitmqtest.URL(t, "admin"), "consumer of "+queue, queue, handle, slog.New(slog.DiscardHandler))
 	go func() {
 		c.Run(ctx)
 		close(done)
@@ -185,6 +197,171 @@ func TestConsumerLeavesTheWaitToTheQueue(t *testing.T) {
 		}
 		if third := receive(t, got); third != "waits" {
 			t.Fatalf("handled %q third, want waits again", third)
+		}
+	})
+}
+
+func TestConsumerHoldsAMessageThroughAnOutage(t *testing.T) {
+	t.Run("LCO-16 a message whose handler reports an outage is handled again after 1 second, then 2, with no failed delivery", func(t *testing.T) {
+		queue := testQueue(t)
+		// With a limit of 1, a second failed delivery would dead-letter the message.
+		delayedRetry(t, queue, 100, 100, 1)
+		at := make(chan time.Time, 5)
+		calls := 0 // the consumer calls its handler from one goroutine
+		stop := consume(t, queue, func(context.Context, []byte) error {
+			at <- time.Now()
+			if calls++; calls < 3 {
+				return rabbitmq.Outage(errors.New("database unreachable"))
+			}
+			return nil
+		})
+		send(t, queue, "held")
+		first, second, third := <-at, <-at, <-at
+		if a, b := second.Sub(first), third.Sub(second); a < 950*time.Millisecond || a > 1800*time.Millisecond || b < 1950*time.Millisecond || b > 3*time.Second {
+			t.Errorf("handled again after %s and then %s, want about 1 s and then 2 s", a, b)
+		}
+		stop()
+		empty(t, queue)
+		empty(t, queue+deadLetterSuffix)
+	})
+
+	t.Run("LCO-16 a message held longer than the queue's consumer timeout stays in hand, and the subscription with it", func(t *testing.T) {
+		// The queue would take a delivery back after 5 seconds; the consumer
+		// asks for 7 days, as long as an event is processed for.
+		queue := testQueue(t, amqp.Table{"x-consumer-timeout": int32(5000)})
+		outageEnds := time.Now().Add(12 * time.Second)
+		got := make(chan string, 20)
+		consume(t, queue, func(_ context.Context, body []byte) error {
+			if time.Now().Before(outageEnds) {
+				return rabbitmq.Outage(errors.New("database unreachable"))
+			}
+			got <- string(body)
+			return nil
+		})
+		send(t, queue, "first")
+		select {
+		case body := <-got:
+			if body != "first" {
+				t.Fatalf("handled %q, want first", body)
+			}
+		case <-time.After(40 * time.Second):
+			t.Fatal("the held message was never handled")
+		}
+		send(t, queue, "second")
+		select {
+		case body := <-got:
+			if body != "second" {
+				t.Fatalf("handled %q next, want second", body)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the next message waited: the subscription was lost")
+		}
+		empty(t, queue+deadLetterSuffix)
+	})
+}
+
+func TestConsumerReturnsADefectAsAFailedDelivery(t *testing.T) {
+	t.Run("LCO-18 a message whose handler fails for another reason goes back as a failed delivery, up to the queue's limit", func(t *testing.T) {
+		queue := testQueue(t)
+		delayedRetry(t, queue, 100, 100, 1)
+		calls := make(chan struct{}, 10)
+		consume(t, queue, func(context.Context, []byte) error {
+			calls <- struct{}{}
+			return errors.New("a defect")
+		})
+		send(t, queue, "broken")
+		d := rabbitmqtest.Get(t, queue+deadLetterSuffix)
+		if string(d.Body) != "broken" || d.Headers["x-first-death-reason"] != "delivery_limit" || len(calls) != 2 {
+			t.Fatalf("dead-lettered %q for %v after %d deliveries; want broken, delivery_limit, 2", d.Body, d.Headers["x-first-death-reason"], len(calls))
+		}
+	})
+}
+
+// failedDeliveries is how often the broker counted a failed delivery of the
+// message: its x-delivery-count header, absent before the first.
+func failedDeliveries(d amqp.Delivery) any {
+	if n, counted := d.Headers["x-delivery-count"]; counted {
+		return n
+	}
+	return int64(0)
+}
+
+func TestConsumerStopsWithoutFailingADelivery(t *testing.T) {
+	t.Run("LCO-19 a stop returns the message held through an outage, with no failed delivery", func(t *testing.T) {
+		queue := testQueue(t)
+		called := make(chan struct{}, 10)
+		stop := consume(t, queue, func(context.Context, []byte) error {
+			called <- struct{}{}
+			return rabbitmq.Outage(errors.New("database unreachable"))
+		})
+		send(t, queue, "held")
+		<-called
+		began := time.Now()
+		stop()
+		if took := time.Since(began); took > 3*time.Second {
+			t.Errorf("the stop took %s, want it not to wait out the outage", took)
+		}
+		if d := rabbitmqtest.Get(t, queue); string(d.Body) != "held" || failedDeliveries(d) != int64(0) {
+			t.Fatalf("the queue holds %q with %v failed deliveries, want held with none", d.Body, failedDeliveries(d))
+		}
+	})
+
+	t.Run("LCO-19 a stop takes no new message: the one in hand is finished and the next stays, with no failed delivery", func(t *testing.T) {
+		queue := testQueue(t)
+		started, finish := make(chan struct{}), make(chan struct{})
+		handled := make(chan string, 10)
+		stop := consume(t, queue, func(_ context.Context, body []byte) error {
+			if string(body) == "first" {
+				close(started)
+				<-finish
+			}
+			handled <- string(body)
+			return nil
+		})
+		send(t, queue, "first")
+		send(t, queue, "second")
+		<-started
+		stopped := make(chan struct{})
+		go func() { stop(); close(stopped) }()
+		time.Sleep(200 * time.Millisecond) // the stop is asked while the first is in hand
+		close(finish)
+		<-stopped
+		if len(handled) != 1 || <-handled != "first" {
+			t.Fatalf("handled %d messages after the stop was asked, want only the first", len(handled)+1)
+		}
+		if d := rabbitmqtest.Get(t, queue); string(d.Body) != "second" || failedDeliveries(d) != int64(0) {
+			t.Fatalf("the queue holds %q with %v failed deliveries, want second with none", d.Body, failedDeliveries(d))
+		}
+	})
+}
+
+func TestConsumerConnectsAgain(t *testing.T) {
+	t.Run("LCO-20 a consumer whose connection the broker closes connects again and goes on consuming", func(t *testing.T) {
+		queue := testQueue(t)
+		got := make(chan string, 2)
+		consume(t, queue, func(_ context.Context, body []byte) error {
+			got <- string(body)
+			return nil
+		})
+		send(t, queue, "before")
+		receive(t, got)
+		// The connection is the one whose client properties carry the name
+		// the consumer gave it; each line is a process ID, a tab, and them.
+		out := rabbitmqtest.Exec(t, "rabbitmqctl", "-q", "list_connections", "pid", "client_properties")
+		closed := 0
+		for line := range strings.SplitSeq(out, "\n") {
+			if pid, properties, found := strings.Cut(line, "\t"); found && strings.Contains(properties, "consumer of "+queue) {
+				rabbitmqtest.Exec(t, "rabbitmqctl", "close_connection", pid, "closed by the test")
+				closed++
+			}
+		}
+		if closed != 1 {
+			t.Fatalf("closed %d connections named after the consumer, want 1: %s", closed, out)
+		}
+		began := time.Now()
+		send(t, queue, "after")
+		if body, took := receive(t, got), time.Since(began); body != "after" || took < 500*time.Millisecond {
+			t.Fatalf("handled %q %s after its connection was closed; want after, and not before the first wait of 1 s", body, took)
 		}
 	})
 }

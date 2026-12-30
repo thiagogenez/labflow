@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/thiagogenez/labflow/libs/go/outbox"
 	"github.com/thiagogenez/labflow/libs/go/rabbitmq"
 )
 
@@ -388,6 +390,43 @@ func TestLateChargeRefundForAPendingOrderWaits(t *testing.T) {
 		}
 		if amount, _ := a.recordedRefund(t, id); amount == nil || len(a.relayed(t, id)) != 1 {
 			t.Fatalf("refund recorded: %t, with %d events; want it recorded with 1", amount != nil, len(a.relayed(t, id)))
+		}
+	})
+}
+
+func TestLateChargeRefundThroughAnOutageOrADefect(t *testing.T) {
+	answers := []error{rabbitmq.ErrOutage, rabbitmq.ErrReject, rabbitmq.ErrLater}
+	t.Run("LCO-16 with the database unreachable the event is to be kept and handled again", func(t *testing.T) {
+		a := newAPI(t)
+		body := refundEvent(t, a, failedOrder(t, a), nil)
+		a.pool.Close()
+		if err := a.svc.HandleEvent(t.Context(), body); !errors.Is(err, rabbitmq.ErrOutage) {
+			t.Fatalf("HandleEvent answered %v, want an outage", err)
+		}
+	})
+	t.Run("LCO-18 a failure that is not an outage is a failed delivery, and records nothing", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		a.exec(t, `ALTER TABLE outbox RENAME TO outbox_away`) // a defect: the statement can never succeed
+		err := a.svc.HandleEvent(t.Context(), refundEvent(t, a, id, nil))
+		if err == nil || slices.ContainsFunc(answers, func(answer error) bool { return errors.Is(err, answer) }) {
+			t.Fatalf("HandleEvent answered %v, want a plain error", err)
+		}
+		if amount, _ := a.recordedRefund(t, id); amount != nil {
+			t.Fatal("the refund is recorded although handling failed")
+		}
+	})
+	t.Run("LCO-18 a failure to build the event is not taken for the database's", func(t *testing.T) {
+		a := newAPI(t)
+		id := failedOrder(t, a)
+		_, err := a.svc.store.RecordLateChargeRefund(t.Context(), id, orderTotal, a.clock.now(), func(Customer) (outbox.Event, error) {
+			return outbox.Event{}, errors.New("no trace context")
+		})
+		if err = refundFailure(err); err == nil || slices.ContainsFunc(answers, func(answer error) bool { return errors.Is(err, answer) }) {
+			t.Fatalf("the failure is answered %v, want a plain error", err)
+		}
+		if amount, _ := a.recordedRefund(t, id); amount != nil {
+			t.Fatal("the refund is recorded although its event could not be built")
 		}
 	})
 }
